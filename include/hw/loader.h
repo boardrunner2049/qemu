@@ -130,6 +130,7 @@ const char *load_elf_strerror(ssize_t error);
  * @as: The AddressSpace to load the ELF to. The value of address_space_memory
  *      is used if nothing is supplied here.
  * @load_rom : Load ELF binary as ROM
+ * @exec_span: Optional span of file-backed executable virtual addresses.
  * @sym_cb: Callback function for symbol table entries
  *
  * Load an ELF file's contents to the emulated system's address space.
@@ -153,7 +154,8 @@ ssize_t load_elf_ram_sym(const char *filename,
                          uint64_t *lowaddr, uint64_t *highaddr,
                          uint32_t *pflags, int elf_data_order, int elf_machine,
                          int clear_lsb, int data_swab,
-                         AddressSpace *as, bool load_rom, symbol_fn_t sym_cb);
+                         AddressSpace *as, bool load_rom, symbol_fn_t sym_cb,
+                         Range *exec_span);
 
 /** load_elf_as:
  * Same as load_elf_ram_sym(), but always loads the elf as ROM

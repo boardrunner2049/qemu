@@ -936,6 +936,9 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
         CPU_FOREACH(cpu) {
             CPUJumpCache *jc = cpu->tb_jmp_cache;
 
+#ifndef CONFIG_USER_ONLY
+            tb_fw_clear_range(jc, tb->pc, tb->pc);
+#endif
             if (qatomic_read(&jc->array[h].tb) == tb) {
                 qatomic_set(&jc->array[h].tb, NULL);
             }

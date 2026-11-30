@@ -25,4 +25,7 @@ void tb_flush(CPUState *cs);
 
 void tcg_flush_jmp_cache(CPUState *cs);
 
+/* Configure a Thumb firmware index before the board starts its vCPU. */
+void tcg_set_thumb_jmp_range(CPUState *cs, uint64_t first, uint64_t last);
+
 #endif /* _TB_FLUSH_H_ */

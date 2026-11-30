@@ -22,12 +22,56 @@
  * non-NULL value of 'tb'.  Strictly speaking pc is only needed for
  * CF_PCREL, but it's used always for simplicity.
  */
+#define TB_FW_PAGE_SLOTS 256
+
+typedef struct FirmwareJumpPage {
+    TranslationBlock *slot[TB_FW_PAGE_SLOTS];
+} FirmwareJumpPage;
+
 typedef struct CPUJumpCache {
     struct rcu_head rcu;
     struct {
         TranslationBlock *tb;
         vaddr pc;
     } array[TB_JMP_CACHE_SIZE];
+#ifndef CONFIG_USER_ONLY
+    vaddr fw_base;
+    size_t fw_span;
+    size_t fw_npages;
+    FirmwareJumpPage *fw_pages;
+    /* Only the owning CPU fills leaves. Other CPUs can retire a whole leaf. */
+    FirmwareJumpPage **fw_active;
+#endif
 } CPUJumpCache;
+
+#ifndef CONFIG_USER_ONLY
+static inline bool tb_fw_contains(const CPUJumpCache *jc, vaddr pc)
+{
+    return pc - jc->fw_base < jc->fw_span && !(pc & 1);
+}
+
+static inline void tb_fw_clear_all(CPUJumpCache *jc)
+{
+    for (size_t i = 0; i < jc->fw_npages; i++) {
+        qatomic_set(&jc->fw_active[i], NULL);
+    }
+}
+
+/* Retire all leaves touched by the inclusive guest virtual address range. */
+static inline void tb_fw_clear_range(CPUJumpCache *jc, vaddr lo, vaddr hi)
+{
+    if (jc->fw_span && hi >= jc->fw_base) {
+        vaddr first = MAX(lo, jc->fw_base) - jc->fw_base;
+        vaddr last = MIN(hi - jc->fw_base, jc->fw_span - 1);
+
+        if (first <= last) {
+            for (size_t i = first / (2 * TB_FW_PAGE_SLOTS);
+                 i <= last / (2 * TB_FW_PAGE_SLOTS); i++) {
+                qatomic_set(&jc->fw_active[i], NULL);
+            }
+        }
+    }
+}
+#endif
 
 #endif /* ACCEL_TCG_TB_JMP_CACHE_H */

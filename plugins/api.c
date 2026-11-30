@@ -470,7 +470,7 @@ __attribute__((weak)) void armv7m_load_elf(CPUState *cs, const char *kernel_file
     if (kernel_filename && as) {
         load_elf_ram_sym(kernel_filename, NULL, NULL, NULL,
                          &entry, NULL, NULL,
-                         NULL, ELFDATA2LSB, EM_NONE, 1, 0, as, false, NULL);
+                         NULL, ELFDATA2LSB, EM_NONE, 1, 0, as, false, NULL, NULL);
     }
 }
 

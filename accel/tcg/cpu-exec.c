@@ -43,6 +43,8 @@
 #include "system/tcg.h"
 #ifndef CONFIG_USER_ONLY
 #include "system/address-spaces.h"
+#include "exec/tb-flush.h"
+#include "qemu/units.h"
 #include "system/memory.h"
 #endif
 #include "exec/helper-proto-common.h"
@@ -220,6 +222,24 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
     return tb;
 }
 
+#ifndef CONFIG_USER_ONLY
+/* Both tables are private to the vCPU. Cross-CPU invalidation only touches
+ * the active pointers. Reinitialize a retired leaf before publishing it. */
+static TranslationBlock **tb_fw_slot(CPUJumpCache *jc, vaddr pc)
+{
+    size_t index = (pc - jc->fw_base) >> 1;
+    size_t leaf = index / TB_FW_PAGE_SLOTS;
+    FirmwareJumpPage *page = qatomic_read(&jc->fw_active[leaf]);
+
+    if (unlikely(!page)) {
+        page = &jc->fw_pages[leaf];
+        memset(page, 0, sizeof(*page));
+        qatomic_set(&jc->fw_active[leaf], page);
+    }
+    return &page->slot[index % TB_FW_PAGE_SLOTS];
+}
+#endif
+
 /**
  * tb_lookup:
  * @cpu: CPU that will execute the returned translation block
@@ -243,9 +263,22 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
     /* we should never be trying to look up an INVALID tb */
     tcg_debug_assert(!(s.cflags & CF_INVALID));
 
-    hash = tb_jmp_cache_hash_func(s.pc);
     jc = cpu->tb_jmp_cache;
+#ifndef CONFIG_USER_ONLY
+    if (tb_fw_contains(jc, s.pc)) {
+        TranslationBlock **slot = tb_fw_slot(jc, s.pc);
 
+        tb = *slot;
+        if (likely(tb && tb->cs_base == s.cs_base && tb->flags == s.flags &&
+                   tb_cflags(tb) == s.cflags)) {
+            goto hit;
+        }
+        tb = tb_htable_lookup(cpu, s);
+        *slot = tb;
+        return tb;
+    }
+#endif
+    hash = tb_jmp_cache_hash_func(s.pc);
     tb = qatomic_read(&jc->array[hash].tb);
     if (likely(tb &&
                jc->array[hash].pc == s.pc &&
@@ -1111,7 +1144,6 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             tb = tb_lookup(cpu, s);
             if (tb == NULL) {
                 CPUJumpCache *jc;
-                uint32_t h;
 
                 mmap_lock();
                 tb = tb_gen_code(cpu, s);
@@ -1121,10 +1153,17 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                  * We add the TB in the virtual pc hash table
                  * for the fast lookup
                  */
-                h = tb_jmp_cache_hash_func(s.pc);
                 jc = cpu->tb_jmp_cache;
-                jc->array[h].pc = s.pc;
-                qatomic_set(&jc->array[h].tb, tb);
+#ifndef CONFIG_USER_ONLY
+                if (tb_fw_contains(jc, s.pc)) {
+                    *tb_fw_slot(jc, s.pc) = tb;
+                } else
+#endif
+                {
+                    uint32_t h = tb_jmp_cache_hash_func(s.pc);
+                    jc->array[h].pc = s.pc;
+                    qatomic_set(&jc->array[h].tb, tb);
+                }
             }
 
 #ifndef CONFIG_USER_ONLY
@@ -1256,6 +1295,43 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
     return true;
 }
 
+#ifndef CONFIG_USER_ONLY
+void tcg_set_thumb_jmp_range(CPUState *cs, uint64_t first, uint64_t last)
+{
+    CPUJumpCache *jc = cs->tb_jmp_cache;
+    uint64_t base = first & ~UINT64_C(1);
+    size_t span, npages;
+
+    /* At most 16 MiB of guest addresses (64 MiB of slots on a 64-bit
+     * host). Oversized, sparse or unavailable images keep the usual cache. */
+    if (!jc || jc->fw_span || last < first || last - base >= 16 * MiB ||
+        g_strcmp0(g_getenv("QEMU_TB_FIRMWARE_INDEX"), "off") == 0) {
+        return;
+    }
+    span = last - base + 1;
+    npages = DIV_ROUND_UP(span, 2 * TB_FW_PAGE_SLOTS);
+    jc->fw_pages = g_try_new0(FirmwareJumpPage, npages);
+    jc->fw_active = g_try_new0(FirmwareJumpPage *, npages);
+    if (!jc->fw_pages || !jc->fw_active) {
+        g_clear_pointer(&jc->fw_active, g_free);
+        g_clear_pointer(&jc->fw_pages, g_free);
+        return;
+    }
+    jc->fw_base = base;
+    jc->fw_npages = npages;
+    jc->fw_span = span;
+}
+#endif
+
+static void tcg_free_jmp_cache(CPUJumpCache *jc)
+{
+#ifndef CONFIG_USER_ONLY
+    g_free(jc->fw_active);
+    g_free(jc->fw_pages);
+#endif
+    g_free(jc);
+}
+
 /* undo the initializations in reverse order */
 void tcg_exec_unrealizefn(CPUState *cpu)
 {
@@ -1264,5 +1340,5 @@ void tcg_exec_unrealizefn(CPUState *cpu)
 #endif /* !CONFIG_USER_ONLY */
 
     tlb_destroy(cpu);
-    g_free_rcu(cpu->tb_jmp_cache, rcu);
+    call_rcu(cpu->tb_jmp_cache, tcg_free_jmp_cache, rcu);
 }

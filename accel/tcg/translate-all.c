@@ -653,6 +653,9 @@ void tcg_flush_jmp_cache(CPUState *cpu)
         return;
     }
 
+#ifndef CONFIG_USER_ONLY
+    tb_fw_clear_all(jc);
+#endif
     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
         qatomic_set(&jc->array[i].tb, NULL);
     }

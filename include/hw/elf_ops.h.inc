@@ -321,7 +321,7 @@ static ssize_t glue(load_elf, SZ)(const char *name, int fd,
                                   uint32_t *pflags, int elf_machine,
                                   int clear_lsb, int data_swab,
                                   AddressSpace *as, bool load_rom,
-                                  symbol_fn_t sym_cb)
+                                  symbol_fn_t sym_cb, Range *exec_span)
 {
     struct elfhdr ehdr;
     struct elf_phdr *phdr = NULL, *ph;
@@ -419,6 +419,9 @@ static ssize_t glue(load_elf, SZ)(const char *name, int fd,
         goto fail;
     }
 
+    if (exec_span) {
+        range_make_empty(exec_span);
+    }
     total_size = 0;
     for(i = 0; i < ehdr.e_phnum; i++) {
         ph = &phdr[i];
@@ -435,6 +438,14 @@ static ssize_t glue(load_elf, SZ)(const char *name, int fd,
 
                 data = (uint8_t *)g_mapped_file_get_contents(mapped_file);
                 data += data_offset;
+                if (exec_span && (ph->p_flags & PF_X)) {
+                    Range segment;
+                    uint64_t start = ph->p_vaddr;
+                    uint64_t last = MIN(file_size - 1, UINT64_MAX - start);
+
+                    range_set_bounds(&segment, start, start + last);
+                    range_extend(exec_span, &segment);
+                }
             }
 
             /* The ELF spec is somewhat vague about the purpose of the

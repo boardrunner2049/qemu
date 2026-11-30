@@ -158,6 +158,7 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
         return;
     }
 
+    tb_fw_clear_range(jc, page_addr, page_addr | ~TARGET_PAGE_MASK);
     i0 = tb_jmp_cache_hash_page(page_addr);
     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
         qatomic_set(&jc->array[i0 + i].tb, NULL);
@@ -744,6 +745,10 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
      * If the length is larger than the jump cache size, then it will take
      * longer to clear each entry individually than it will to clear it all.
      */
+    if (d.bits < target_long_bits() && cpu->tb_jmp_cache) {
+        /* Partial VA tags can match aliases outside the requested range. */
+        tb_fw_clear_all(cpu->tb_jmp_cache);
+    }
     if (d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
         tcg_flush_jmp_cache(cpu);
         tcg_supercache_mapping_changed(cpu);    /* supercache v6 Q7 */

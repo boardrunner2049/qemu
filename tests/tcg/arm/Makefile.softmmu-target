@@ -18,7 +18,13 @@ test-armv6m-undef: test-armv6m-undef.S
 
 run-test-armv6m-undef: QEMU_OPTS=-semihosting-config enable=on,target=native,chardev=output -M microbit -kernel
 
-ARM_TESTS+=test-armv6m-undef
+test-thumb-jmp-cache: test-thumb-jmp-cache.S
+	$(CC) -mcpu=cortex-m3 -mthumb -mfloat-abi=soft -nostdlib -static \
+		-Wl,--build-id=none,-Ttext=0,-e,reset $< -o $@
+
+run-test-thumb-jmp-cache: QEMU_OPTS=-M mps2-an385 -display none -semihosting -kernel
+
+ARM_TESTS+=test-armv6m-undef test-thumb-jmp-cache
 
 # These objects provide the basic boot code and helper functions for all tests
 CRT_OBJS=boot.o
