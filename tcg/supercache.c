@@ -121,6 +121,7 @@ static struct {
     bool configured;
     bool initialized;
     bool flat;
+    bool immutable_firmware;
 } supercache = {
     .fd = -1,
 };
@@ -322,6 +323,7 @@ static void sync_cache(void)
 }
 
 static void sc6_configure_from_env(void);
+static void configure_restore_stats(void);
 
 /* scc H1 needs to reject supercache-flat; see tcg/sc-capture.c. */
 bool tcg_supercache_flat_requested(void)
@@ -332,6 +334,8 @@ bool tcg_supercache_flat_requested(void)
 void tcg_supercache_configure(const char *path, bool flat, int splitwx,
                               unsigned max_threads)
 {
+    const char *immutable = getenv("QEMU_SC_IMMUTABLE_FIRMWARE");
+
     if (!path) {
         /* Let capture/profile reject their switch without a supercache. */
         scc_configure_from_env();
@@ -349,6 +353,11 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
     supercache.path = g_canonicalize_filename(path, NULL);
     supercache.configured = true;
     supercache.flat = flat;
+    if (immutable && strcmp(immutable, "1")) {
+        error_report("QEMU_SC_IMMUTABLE_FIRMWARE must be exactly 1 when set");
+        exit(EXIT_FAILURE);
+    }
+    supercache.immutable_firmware = immutable != NULL;
     sc6_configure_from_env();
     scc_configure_from_env();
     scp_configure_from_env();
@@ -1738,6 +1747,7 @@ int tcg_supercache_alloc_code_buffer(size_t size, void **buffer,
         write_header();
     }
     supercache.initialized = true;
+    configure_restore_stats();
     atexit(sync_cache);
     *buffer = supercache.buffer;
     return PROT_NONE;
@@ -1908,6 +1918,7 @@ static GArray *restore_hints;
 static bool restore_initialized;
 static bool restore_stats_window;
 static const char *restore_stats_path;
+static uint64_t restore_guest_hash_checks;
 static RestoreCounts restore_all, restore_benchmark;
 
 static void write_restore_counts(FILE *f, const RestoreCounts *c)
@@ -1928,14 +1939,27 @@ static void write_restore_stats(void)
     }
     fprintf(f, "{\"schema\":\"fastdyn.supercache_restore_stats/1\","
             "\"records_validated\":%u,\"hint_records\":%u,"
+            "\"immutable_firmware\":%s,\"guest_hash_checks\":%" PRIu64 ","
             "\"hint_file_valid\":%s,\"all\":",
             supercache.entry_count, restore_hints ? restore_hints->len : 0,
+            supercache.immutable_firmware ? "true" : "false", restore_guest_hash_checks,
             restore_hints ? "true" : "false");
     write_restore_counts(f, &restore_all);
     fputs(",\"benchmark\":", f);
     write_restore_counts(f, &restore_benchmark);
     fputs("}\n", f);
     fclose(f);
+}
+
+static void configure_restore_stats(void)
+{
+    const char *path = getenv("QEMU_SC_RESTORE_STATS");
+
+    /* A cold cache can finish without restoring a public TB. */
+    if (path && *path) {
+        restore_stats_path = path;
+        atexit(write_restore_stats);
+    }
 }
 
 void tcg_supercache_restore_window(bool started)
@@ -2005,12 +2029,6 @@ static void init_restore_hints(void)
     GArray *rows;
 
     restore_initialized = true;
-    restore_stats_path = getenv("QEMU_SC_RESTORE_STATS");
-    if (restore_stats_path && *restore_stats_path) {
-        atexit(write_restore_stats);
-    } else {
-        restore_stats_path = NULL;
-    }
     if ((mode && strcmp(mode, "verified")) || supercache.flat ||
         h->version != SUPERCACHE_VERSION || h->record_count > UINT32_MAX ||
         !h->record_count) {
@@ -2127,10 +2145,17 @@ static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
     if (entry->used) {
         return supercache.flat ? tb : NULL;
     }
-    if (!second_page_matches(cpu, state, r) ||
-        guest_hash(r->page_addr0, r->page_addr1,
-                   r->guest_size) != r->guest_hash) {
+    if (!second_page_matches(cpu, state, r)) {
         return NULL;
+    }
+    if (!supercache.immutable_firmware) {
+        if (unlikely(restore_stats_path)) {
+            restore_guest_hash_checks++;
+        }
+        if (guest_hash(r->page_addr0, r->page_addr1, r->guest_size) !=
+            r->guest_hash) {
+            return NULL;
+        }
     }
 
     tb->pc = r->pc;
