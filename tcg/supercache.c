@@ -124,6 +124,7 @@ static struct {
     bool flat;
     bool sealed;
     bool user_trusted;
+    bool immutable_firmware;
     uint64_t record_checksum_checks;
     bool sealed_skip_irq;
     bool exact_pc;
@@ -329,6 +330,7 @@ static void sync_cache(void)
 
 static void sc6_configure_from_env(void);
 static void sc7_configure_from_env(void);
+static void configure_restore_stats(void);
 
 /* scc H1 needs to reject supercache-flat; see tcg/sc-capture.c. */
 bool tcg_supercache_flat_requested(void)
@@ -341,6 +343,7 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
 {
     const char *sealed = getenv("QEMU_SC_SEALED");
     const char *user_trusted = getenv("QEMU_SC_TRUSTED");
+    const char *immutable = getenv("QEMU_SC_IMMUTABLE_FIRMWARE");
     const char *sealed_skip_irq = getenv("QEMU_SC_SEALED_SKIP_IRQ");
 
     if (!path) {
@@ -377,6 +380,11 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
         exit(EXIT_FAILURE);
     }
     supercache.user_trusted = user_trusted != NULL;
+    if (immutable && strcmp(immutable, "1")) {
+        error_report("QEMU_SC_IMMUTABLE_FIRMWARE must be exactly 1 when set");
+        exit(EXIT_FAILURE);
+    }
+    supercache.immutable_firmware = immutable != NULL;
     supercache.sealed = sealed != NULL;
     supercache.sealed_skip_irq = sealed_skip_irq != NULL;
     supercache.exact_pc = supercache.sealed || getenv("QEMU_SCOPT_SEALED_RANGES");
@@ -1807,8 +1815,10 @@ static void sc7_write_stats(void)
     g_string_append_printf(j, "  \"loaded\": %s,\n",
                            sc7.loaded ? "true" : "false");
     g_string_append_printf(j, "  \"user_trusted_input\": %s,\n"
+                           "  \"immutable_firmware\": %s,\n"
                            "  \"public_record_checksum_checks\": %" PRIu64 ",\n",
                            supercache.user_trusted ? "true" : "false",
+                           supercache.immutable_firmware ? "true" : "false",
                            supercache.record_checksum_checks);
     g_string_append_printf(j, "  \"mode\": \"%s\",\n",
                            sc7.trusted ? "trusted" : "safe");
@@ -2948,6 +2958,7 @@ int tcg_supercache_alloc_code_buffer(size_t size, void **buffer,
         write_header();
     }
     supercache.initialized = true;
+    configure_restore_stats();
     atexit(sync_cache);
     *buffer = supercache.buffer;
     return PROT_NONE;
@@ -3044,6 +3055,17 @@ static uint64_t guest_hash(tb_page_addr_t page0, tb_page_addr_t page1,
         hash = hash_bytes(hash, p, size - first);
     }
     return hash;
+}
+
+/* A restore policy only. Capture always records the hash for later runs. */
+static bool guest_code_matches(const SupercacheRecord *r)
+{
+    if (supercache.immutable_firmware || supercache.user_trusted) {
+        return true;
+    }
+    sc7.guest_hash_checks++;
+    return guest_hash(r->page_addr0, r->page_addr1, r->guest_size) ==
+           r->guest_hash;
 }
 
 static bool sc7_member_internal_slot(uint32_t member, uint16_t field)
@@ -3400,12 +3422,7 @@ static TranslationBlock *sc7_try_region(CPUState *cpu, uint32_t source)
                     sc7.dependency_refusals++;
                     return NULL;
                 }
-                if (supercache.user_trusted) {
-                    continue;
-                }
-                sc7.guest_hash_checks++;
-                if (guest_hash(r->page_addr0, r->page_addr1,
-                               r->guest_size) != r->guest_hash) {
+                if (!guest_code_matches(r)) {
                     sc7.dependency_refusals++;
                     return NULL;
                 }
@@ -3760,14 +3777,27 @@ static void write_restore_stats(void)
     }
     fprintf(f, "{\"schema\":\"fastdyn.supercache_restore_stats/1\","
             "\"records_validated\":%u,\"hint_records\":%u,"
+            "\"immutable_firmware\":%s,\"guest_hash_checks\":%" PRIu64 ","
             "\"hint_file_valid\":%s,\"all\":",
             supercache.entry_count, restore_hints ? restore_hints->len : 0,
+            supercache.immutable_firmware ? "true" : "false", sc7.guest_hash_checks,
             restore_hints ? "true" : "false");
     write_restore_counts(f, &restore_all);
     fputs(",\"benchmark\":", f);
     write_restore_counts(f, &restore_benchmark);
     fputs("}\n", f);
     fclose(f);
+}
+
+static void configure_restore_stats(void)
+{
+    const char *path = getenv("QEMU_SC_RESTORE_STATS");
+
+    /* A cold cache or a region-only run can finish without restoring a public TB. */
+    if (path && *path) {
+        restore_stats_path = path;
+        atexit(write_restore_stats);
+    }
 }
 
 void tcg_supercache_restore_window(bool started)
@@ -3840,12 +3870,6 @@ static void init_restore_hints(void)
     GArray *rows;
 
     restore_initialized = true;
-    restore_stats_path = getenv("QEMU_SC_RESTORE_STATS");
-    if (restore_stats_path && *restore_stats_path) {
-        atexit(write_restore_stats);
-    } else {
-        restore_stats_path = NULL;
-    }
     if ((mode && strcmp(mode, "verified")) || supercache.flat ||
         !(h->version == SC7_VERSION && h->reserved == 0) ||
         h->record_count > UINT32_MAX ||
@@ -3975,12 +3999,8 @@ static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
     if (!supercache.sealed && !second_page_matches(cpu, state, r)) {
         return NULL;
     }
-    if (!sc7.trusted && !supercache.sealed && !supercache.user_trusted) {
-        sc7.guest_hash_checks++;
-        if (guest_hash(r->page_addr0, r->page_addr1,
-                       r->guest_size) != r->guest_hash) {
-            return NULL;
-        }
+    if (!sc7.trusted && !supercache.sealed && !guest_code_matches(r)) {
+        return NULL;
     }
     if (unlikely(sc7.loaded && !sc7.trusted)) {
         TranslationBlock *private_entry = sc7_try_region(cpu,
