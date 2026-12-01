@@ -336,7 +336,18 @@ enum qemu_plugin_cb_flags {
     QEMU_PLUGIN_CB_R_REGS,
     QEMU_PLUGIN_CB_RW_REGS,
 	QEMU_PLUGIN_CB_RW_CFI = 4,
+    /*
+     * Optional property of regular TB/insn execution callbacks. The callback
+     * preserves control flow, translation flags, instruction mappings and
+     * instruction-fetch permissions, including indirect effects through MMIO.
+     * It still executes in its original position with the given register access.
+     */
+    QEMU_PLUGIN_CB_PRESERVES_TB_KEY = 8,
 };
+
+/** Return the optional FastDyn regular-callback effect bits supported here. */
+QEMU_PLUGIN_API
+unsigned int qemu_plugin_fastdyn_callback_effects(void);
 
 enum qemu_plugin_mem_rw {
     QEMU_PLUGIN_MEM_R = 1,

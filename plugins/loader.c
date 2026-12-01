@@ -42,6 +42,7 @@
 QEMU_BUILD_BUG_ON(QEMU_PLUGIN_EV_MAX > 32);
 
 struct qemu_plugin_desc {
+    GModule *preloaded;
     char *path;
     char **argv;
     QTAILQ_ENTRY(qemu_plugin_desc) entry;
@@ -188,7 +189,10 @@ static int plugin_load(struct qemu_plugin_desc *desc, const qemu_info_t *info, E
     memset(ctx, 0, sizeof(*ctx));
     ctx->desc = desc;
 
-    ctx->handle = g_module_open(desc->path, G_MODULE_BIND_LOCAL);
+    ctx->handle = g_steal_pointer(&desc->preloaded);
+    if (!ctx->handle) {
+        ctx->handle = g_module_open(desc->path, G_MODULE_BIND_LOCAL);
+    }
     if (ctx->handle == NULL) {
         error_setg(errp, "Could not load plugin %s: %s", desc->path, g_module_error());
         goto err_dlopen;
@@ -277,8 +281,26 @@ static void plugin_desc_free(struct qemu_plugin_desc *desc)
         g_free(desc->argv[i]);
     }
     g_free(desc->argv);
+    if (desc->preloaded) {
+        g_module_close(desc->preloaded);
+    }
     g_free(desc->path);
     g_free(desc);
+}
+
+/* Map plugin code before the supercache fingerprints executable mappings.
+ * Registration still takes place at the normal machine initialization stage. */
+void qemu_plugin_preload_list(QemuPluginList *head, Error **errp)
+{
+    struct qemu_plugin_desc *desc;
+    QTAILQ_FOREACH(desc, head, entry) {
+        desc->preloaded = g_module_open(desc->path, G_MODULE_BIND_LOCAL);
+        if (!desc->preloaded) {
+            error_setg(errp, "cannot preload plugin %s: %s", desc->path,
+                       g_module_error());
+            return;
+        }
+    }
 }
 
 /**

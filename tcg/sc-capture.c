@@ -833,6 +833,19 @@ void scc_translate_begin(void)
     pre_overflow = false;
 }
 
+void scc_promote_direct_bl(uint64_t dest_vaddr, int insn_idx)
+{
+    for (unsigned int i = 0; i < pre_n_exits; i++) {
+        ScmStaticExit *exit = &pre_exits[i];
+        if (exit->slot == 0xff && exit->insn_idx == insn_idx &&
+            exit->dest_vaddr == dest_vaddr) {
+            exit->slot = 0;
+            exit->direct = 1;
+            return;
+        }
+    }
+}
+
 void scc_static_exit(unsigned slot, uint64_t dest_vaddr, bool direct,
                      int insn_idx)
 {
@@ -1375,6 +1388,7 @@ void scc_pool_entry(const TCGContext *s, const void *l, int r, intptr_t a,
                     unsigned n, const void *d, uintptr_t v) { }
 void scc_tb_end(const TCGContext *s, const TranslationBlock *tb, size_t n) { }
 void scc_translate_begin(void) { }
+void scc_promote_direct_bl(uint64_t d, int i) { }
 void scc_static_exit(unsigned s, uint64_t d, bool dir, int i) { }
 void scc_tb_commit(const TranslationBlock *tb, uint64_t slot,
                    const void *r, size_t n, const void *b) { }

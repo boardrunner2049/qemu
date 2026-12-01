@@ -286,6 +286,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
      * This flag controls only the translation length.  Clear it before the
      * TB key and target translator see cflags, so the resulting one-insn TB
      * is the canonical ordinary-context implementation for that entry. */
+    if (tcg_supercache_sealed_icount()) {
+        cpu_abort(cpu, "sealed icount forbids translation at pc=%" VADDR_PRIx
+                  " flags=%x cs_base=%" PRIx64 " cflags=%x",
+                  s.pc, s.flags, (uint64_t)s.cs_base, s.cflags);
+    }
     s.cflags &= ~CF_SCOPT_ONE_INSN;
     phys_pc = get_page_addr_code_hostp(env, s.pc, &host_pc);
 
@@ -594,7 +599,7 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
     CPUClass *cc;
     uint32_t n;
 
-    if (tcg_supercache_sealed()) {
+    if (tcg_supercache_sealed() && !tcg_supercache_sealed_icount()) {
         cpu_abort(cpu, "sealed supercache forbids in-QEMU I/O recovery at pc=%p",
                   (void *)retaddr);
     }

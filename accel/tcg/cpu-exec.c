@@ -18,6 +18,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/fw-direct-bl.h"
+#include "qemu/cutils.h"
 #include "qemu/qemu-print.h"
 #include "qapi/error.h"
 #include "qapi/type-helpers.h"
@@ -46,6 +48,8 @@
 #include "exec/tb-flush.h"
 #include "qemu/units.h"
 #include "system/memory.h"
+#include "hw/boards.h"
+#include "qemu/notify.h"
 #endif
 #include "exec/helper-proto-common.h"
 #include "tb-jmp-cache.h"
@@ -53,6 +57,208 @@
 #include "tb-context.h"
 #include "tb-internal.h"
 #include "internal-common.h"
+
+#ifndef CONFIG_USER_ONLY
+/* Cortex-M4 has a PMSA identity map. Its MPU and the board's FlatView can
+ * still change fetch permissions or backing. Each link is valid only until
+ * a TLB/mapping event. Restrict the experiment to a single vCPU so a local
+ * flush retires every reader of the patched code. */
+static struct {
+    CPUState *cpu;
+    GHashTable *slots;
+    uint64_t installs;
+    bool map_known;
+    bool mapped;
+    uint64_t base, span;
+    ram_addr_t ram;
+} fw_bl;
+
+bool tcg_fw_bl_enabled(void)
+{
+    static gsize mode;
+    if (g_once_init_enter(&mode)) {
+        const char *option = g_getenv("QEMU_TB_DIRECT_BL");
+        g_once_init_leave(&mode, option && !strcmp(option, "on") ? 2 : 1);
+    }
+    return mode == 2;
+}
+
+typedef struct {
+    uint64_t base, end;
+    ram_addr_t ram;
+    const MemoryRegion *mr;
+    bool aliases;
+} FirmwareBLMap;
+
+static bool fw_bl_find_range(Int128 start128, Int128 len128,
+                             const MemoryRegion *mr, hwaddr off, void *opaque)
+{
+    FirmwareBLMap *map = opaque;
+    uint64_t start = int128_getlo(start128), len = int128_getlo(len128);
+
+    if (!int128_gethi(start128) && !int128_gethi(len128) && start <= map->base &&
+        map->end - start < len && memory_region_is_rom((MemoryRegion *)mr)) {
+        map->mr = mr;
+        map->ram = memory_region_get_ram_addr((MemoryRegion *)mr) + off + map->base - start;
+    }
+    return false;
+}
+
+static bool fw_bl_check_alias(Int128 start128, Int128 len128,
+                              const MemoryRegion *mr, hwaddr off, void *opaque)
+{
+    FirmwareBLMap *map = opaque;
+    uint64_t start = int128_getlo(start128), len = int128_getlo(len128);
+    ram_addr_t first;
+
+    if (memory_region_get_iommu((MemoryRegion *)mr)) {
+        map->aliases = true;
+        return true;
+    }
+    if (mr->ram_block != map->mr->ram_block) {
+        return false;
+    }
+    first = memory_region_get_ram_addr((MemoryRegion *)mr) + off;
+    if (int128_gethi(start128) || int128_gethi(len128) ||
+        (first <= map->ram + map->end - map->base && map->ram - MIN(map->ram, first) < len &&
+         start - first != map->base - map->ram)) {
+        map->aliases = true;
+        return true;
+    }
+    return false;
+}
+
+static bool fw_bl_rom(CPUState *cpu)
+{
+    if (!cpu || first_cpu != cpu || CPU_NEXT(cpu) ||
+        strcmp(object_get_typename(OBJECT(cpu)), "cortex-m4-arm-cpu") ||
+        !cpu->tb_jmp_cache || !cpu->tb_jmp_cache->fw_span ||
+        MACHINE(qdev_get_machine())->smp.max_cpus != 1) {
+        return false;
+    }
+    if (!fw_bl.map_known) {
+        CPUJumpCache *jc = cpu->tb_jmp_cache;
+        FirmwareBLMap map = { .base = jc->fw_base, .end = jc->fw_base + jc->fw_span - 1 };
+        WITH_RCU_READ_LOCK_GUARD() {
+            FlatView *view = address_space_to_flatview(cpu_get_address_space(cpu, 0));
+            flatview_for_each_range(view, fw_bl_find_range, &map);
+            if (map.mr) {
+                flatview_for_each_range(view, fw_bl_check_alias, &map);
+            }
+        }
+        fw_bl.cpu = cpu;
+        fw_bl.base = jc->fw_base;
+        fw_bl.span = jc->fw_span;
+        fw_bl.ram = map.ram;
+        fw_bl.mapped = map.mr && !map.aliases;
+        fw_bl.map_known = true;
+    }
+    return fw_bl.mapped;
+}
+
+bool tcg_fw_bl_translation(CPUState *cpu, uint64_t from, uint64_t to)
+{
+    return tcg_fw_bl_enabled() && fw_bl_rom(cpu) &&
+           from - fw_bl.base < fw_bl.span && to - fw_bl.base < fw_bl.span;
+}
+
+void tcg_fw_bl_mapping_changed(CPUState *cpu)
+{
+    if (!cpu || cpu != fw_bl.cpu) {
+        return;
+    }
+    fw_bl.map_known = false;
+    if (fw_bl.slots && g_hash_table_size(fw_bl.slots)) {
+        GHashTableIter it;
+        gpointer key;
+        qemu_thread_jit_write();
+        g_hash_table_iter_init(&it, fw_bl.slots);
+        while (g_hash_table_iter_next(&it, &key, NULL)) {
+            uintptr_t tagged = (uintptr_t)key;
+            TranslationBlock *r = (TranslationBlock *)(tagged & ~(uintptr_t)1);
+            unsigned n = tagged & 1;
+            uintptr_t dest = qatomic_read(&r->jmp_dest[n]);
+            if (!(tb_cflags(r) & CF_INVALID) && dest && !(dest & 1)) {
+                tb_unlink_jump(r, n);
+            }
+            g_hash_table_iter_remove(&it);
+        }
+        qemu_thread_jit_execute();
+    }
+}
+
+void tcg_fw_bl_discard(void)
+{
+    /* Retire live slots before the full flush can reuse their arena. */
+    tcg_fw_bl_mapping_changed(fw_bl.cpu);
+}
+
+static void fw_bl_debug_work(CPUState *cpu, run_on_cpu_data unused)
+{
+    tcg_fw_bl_mapping_changed(cpu);
+}
+
+void tcg_fw_bl_debug_changed(CPUState *cpu)
+{
+    if (tcg_fw_bl_enabled() && cpu && cpu->created) {
+        if (qemu_cpu_is_self(cpu) || cpu_in_exclusive_context(cpu)) {
+            tcg_fw_bl_mapping_changed(cpu);
+        } else {
+            async_safe_run_on_cpu(cpu, fw_bl_debug_work, RUN_ON_CPU_NULL);
+        }
+    }
+}
+
+static void fw_bl_breakpoint_changed(Notifier *notifier, void *data)
+{
+    tcg_fw_bl_debug_changed(data);
+}
+static Notifier fw_bl_breakpoint_notifier = { .notify = fw_bl_breakpoint_changed };
+
+static bool fw_bl_install(CPUState *cpu, TranslationBlock *src, TranslationBlock *dst,
+                          unsigned slot, uint64_t pc, bool *track)
+{
+    ram_addr_t r = tb_page_addr0(src), c = tb_page_addr0(dst);
+    uint16_t off = src->jmp_reset_offset[slot];
+    if (!tcg_fw_bl_enabled() || off == TB_JMP_OFFSET_INVALID ||
+        off + FW_BL_NOP_LEN > src->tc.size ||
+        memcmp((const uint8_t *)src->tc.ptr + off, FW_BL_RESET_NOP, FW_BL_NOP_LEN)) {
+        return true;  /* Ordinary links keep their existing policy. */
+    }
+    /* Fail closed on remap or aliasing, even if two VAs now map to the
+     * same physical page. Old translated records can outlive a TLB flush. */
+    if (!fw_bl_rom(cpu)) {
+        return false;
+    }
+    if (r - fw_bl.ram >= fw_bl.span || c - fw_bl.ram >= fw_bl.span ||
+        pc != fw_bl.base + (c - fw_bl.ram) ||
+        (!(tb_cflags(src) & CF_PCREL) &&
+         (src->pc != fw_bl.base + (r - fw_bl.ram) || dst->pc != pc)) ||
+        tb_page_addr1(src) != -1 || tb_page_addr1(dst) != -1 ||
+        tb_cflags(src) != tb_cflags(dst) ||
+        src->flags != dst->flags || src->cs_base != dst->cs_base ||
+        !QTAILQ_EMPTY(&cpu->breakpoints) || cpu->singlestep_enabled ||
+        qatomic_read(&one_insn_per_tb) || qemu_loglevel_mask(CPU_LOG_TB_NOCHAIN)) {
+        return false;
+    }
+    *track = true;
+    return true;
+}
+
+static void fw_bl_record(TranslationBlock *src, unsigned slot)
+{
+    if (!fw_bl.slots) {
+        fw_bl.slots = g_hash_table_new(g_direct_hash, g_direct_equal);
+    }
+    g_hash_table_add(fw_bl.slots, (void *)((uintptr_t)src | slot));
+    fw_bl.installs++;
+}
+
+uint64_t tcg_fw_bl_install_count(void)
+{
+    return fw_bl.installs;
+}
+#endif
 
 /* -icount align implementation. */
 
@@ -984,12 +1190,145 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
 }
 
 #ifndef CONFIG_USER_ONLY
+static uint16_t scopt_rom_halfword(vaddr pc)
+{
+    hwaddr offset, length = 2;
+    MemoryRegion *mr = address_space_translate(&address_space_memory, pc,
+                                                &offset, &length, false,
+                                                MEMTXATTRS_UNSPECIFIED);
+    if (!memory_region_is_rom(mr) || length != 2) {
+        error_report("sealed entry 0x%" VADDR_PRIx " is not immutable mapped ROM", pc);
+        exit(EXIT_FAILURE);
+    }
+    const uint8_t *bytes = (uint8_t *)memory_region_get_ram_ptr(mr) + offset;
+    return bytes[0] | ((uint16_t)bytes[1] << 8);
+}
+
+static void scopt_sealed_singleton(CPUState *cpu, TCGTBCPUState query,
+                                   FILE *trace, bool fresh)
+{
+    TranslationBlock *tb = tb_lookup(cpu, query);
+    if (tb && fresh) {
+        mmap_lock();
+        tb_phys_invalidate(tb, -1);
+        mmap_unlock();
+        tb = NULL;
+    }
+    if (!tb) {
+        TCGTBCPUState one = query;
+        one.cflags |= CF_SCOPT_ONE_INSN;
+        mmap_lock();
+        tb = tb_gen_code(cpu, one);
+        mmap_unlock();
+    }
+    if (tb->icount != 1 || tb->pc != query.pc || tb->cflags != query.cflags ||
+        tb->flags != query.flags || tb->cs_base != query.cs_base ||
+        tb_page_addr0(tb) == (tb_page_addr_t)-1) {
+        error_report("sealed producer retained the wrong TB at 0x%" VADDR_PRIx, query.pc);
+        exit(EXIT_FAILURE);
+    }
+    if (trace) {
+        fprintf(trace, "tb %" PRIx64 " %" PRIx64 " %" PRIx64 " %" PRIx32
+                " %" PRIx64 " %" PRIx32 " %u %u\n", (uint64_t)tb->pc,
+                (uint64_t)tb_page_addr0(tb), (uint64_t)tb_page_addr1(tb),
+                tb->flags, (uint64_t)tb->cs_base, tb->cflags, tb->size, tb->icount);
+    }
+    /* An ordinary hot TB can now be captured under the same exact key. */
+    mmap_lock();
+    tb_phys_invalidate(tb, -1);
+    mmap_unlock();
+}
+
+/* ARM Thumb IT encodes the condition and up to four following instructions.
+ * Construct only the per-PC ITSTATE reaching each of those instructions;
+ * other architecture flags and the immutable mapping are the live ones. */
+static void scopt_sealed_it_range(CPUState *cpu, TCGTBCPUState context,
+                                  vaddr start, vaddr end, vaddr first, vaddr last)
+{
+    vaddr scan = MAX(start, first >= 16 ? first - 16 : 0);
+    for (vaddr pc = scan; pc < last; pc += 2) {
+        uint16_t insn = scopt_rom_halfword(pc);
+        unsigned it = insn & 0xff;
+        if ((insn & 0xff00) != 0xbf00 || !(it & 15) || (it >> 4) == 15) {
+            continue;
+        }
+        for (vaddr next = pc + 2; it && next < last; ) {
+            uint16_t op = scopt_rom_halfword(next);
+            unsigned size = (op >> 11) >= 0x1d ? 4 : 2;
+            if (next + size > end) {
+                break;
+            }
+            TCGTBCPUState conditional = context;
+            conditional.pc = next;
+            /* target/arm/cpu.h, TBFLAG_AM32.CONDEXEC [31:24]. */
+            conditional.cs_base |= (uint64_t)it << 24;
+            if (next >= first) {
+                scopt_sealed_singleton(cpu, conditional, NULL, true);
+            }
+            next += size;
+            it = (it & 7) ? ((it & 0xe0) | ((it << 1) & 0x1f)) : 0;
+        }
+    }
+}
+
+/* Fill just the executable page reached in an additional architectural
+ * context. Keep deadline-capped and ordinary TBs in the same page set;
+ * MMIO replay instrumentation and IRQ suppression remain distinct keys. */
+static void scopt_sealed_observed_page(CPUState *cpu, TCGTBCPUState state,
+                                       TCGTBCPUState canonical, char **ranges,
+                                       FILE *pages, GHashTable *seen, bool thumb_it)
+{
+    uint32_t flags = state.cflags & ~CF_COUNT_MASK;
+    if (flags == canonical.cflags) {
+        state.cflags = flags;
+    } else if (state.cflags != (canonical.cflags | CF_NOIRQ | CF_MEMI_ONLY | 1)) {
+        return;
+    }
+    state.cs_base &= ~(UINT64_C(0xff) << 24);
+    if (canonical.flags == state.flags && canonical.cs_base == state.cs_base &&
+        canonical.cflags == state.cflags) {
+        return;
+    }
+    /* Capture 1 KiB of executable ROM around a newly observed context. */
+    vaddr page = state.pc & ~(vaddr)1023;
+    char id[96];
+    snprintf(id, sizeof(id), "%" PRIx64 "/%" PRIx32 "/%" PRIx64 "/%" PRIx32,
+             (uint64_t)page, state.flags, (uint64_t)state.cs_base, state.cflags);
+    if (g_hash_table_contains(seen, id)) {
+        return;
+    }
+    g_hash_table_add(seen, g_strdup(id));
+    for (char **part = ranges; *part; part++) {
+        unsigned long long start, end;
+        if (sscanf(*part, "%llx-%llx", &start, &end) != 2) {
+            abort(); /* validated before enabling the observer */
+        }
+        vaddr first = MAX((vaddr)start, page);
+        vaddr last = MIN((vaddr)end, page + 1024);
+        if (first >= last) {
+            continue;
+        }
+        if (thumb_it) {
+            scopt_sealed_it_range(cpu, state, start, end, first, last);
+        }
+        for (vaddr pc = first; pc < last; pc += 2) {
+            state.pc = pc;
+            scopt_rom_halfword(pc);
+            scopt_sealed_singleton(cpu, state, NULL, true);
+        }
+        fprintf(pages, "%" PRIx64 " %" PRIx64 " %" PRIx32 " %" PRIx64
+                " %" PRIx32 "\n", (uint64_t)first, (uint64_t)last, state.flags,
+                (uint64_t)state.cs_base, state.cflags);
+        fflush(pages);
+    }
+}
+
 /*
- * Whole-firmware sealed-cache producer.  The caller supplies immutable ROM
- * ranges as START-END pairs.  At the first ordinary reset-context dispatch,
- * generate a canonical one-instruction TB for every Thumb halfword without
- * executing it.  CF_SCOPT_ONE_INSN is removed by tb_gen_code before forming
- * the TB key, so replay looks these entries up with the normal cflags.
+ * Generate ordinary one-instruction TBs throughout immutable ROM at reset
+ * or on entry to a selected live context. CF_SCOPT_ONE_INSN restricts
+ * translation length without changing the recorded dispatch key. Sealed
+ * replay requires the exact guest mapping and an independently verified
+ * coverage certificate for these ranges.
  */
 static void scopt_sealed_pretranslate(CPUState *cpu, TCGTBCPUState *context)
 {
@@ -997,12 +1336,46 @@ static void scopt_sealed_pretranslate(CPUState *cpu, TCGTBCPUState *context)
     static bool configured;
     static const char *ranges;
     static const char *trace_path;
+    static bool include_it;
+    static bool observe_pages;
+    static FILE *page_trace;
+    static char **page_ranges;
+    static GHashTable *page_keys;
+    static TCGTBCPUState canonical;
+    static bool select_context;
+    static uint32_t selected_flags;
+    static uint64_t selected_cs_base;
     g_auto(GStrv) parts = NULL;
     FILE *trace;
 
     if (unlikely(!configured)) {
         ranges = getenv("QEMU_SCOPT_SEALED_RANGES");
+        const char *requested = getenv("QEMU_SCOPT_SEALED_CONTEXT");
+        const char *it = getenv("QEMU_SCOPT_SEALED_THUMB_IT");
+        if (it && (strcmp(it, "1") || !ranges)) {
+            error_report("QEMU_SCOPT_SEALED_THUMB_IT requires sealed capture and value 1");
+            exit(EXIT_FAILURE);
+        }
+        include_it = it != NULL;
+        const char *pages = getenv("QEMU_SCOPT_SEALED_CONTEXT_PAGES");
+        if (pages && (strcmp(pages, "1") || !ranges)) {
+            error_report("QEMU_SCOPT_SEALED_CONTEXT_PAGES requires sealed capture and value 1");
+            exit(EXIT_FAILURE);
+        }
+        observe_pages = pages != NULL;
         trace_path = getenv("QEMU_SCOPT_SEALED_TRACE");
+        if (requested) {
+            g_auto(GStrv) fields = g_strsplit(requested, ":", 3);
+            uint64_t flags;
+            if (!ranges || !trace_path || g_strv_length(fields) != 2 ||
+                qemu_strtou64(fields[0], NULL, 16, &flags) || flags > UINT32_MAX ||
+                qemu_strtou64(fields[1], NULL, 16, &selected_cs_base)) {
+                error_report("sealed producer context must be hex FLAGS:CS_BASE with ranges and trace");
+                exit(EXIT_FAILURE);
+            }
+            selected_flags = flags;
+            select_context = true;
+        }
         configured = true;
     }
     if (ranges || trace_path || tcg_supercache_sealed()) {
@@ -1011,6 +1384,10 @@ static void scopt_sealed_pretranslate(CPUState *cpu, TCGTBCPUState *context)
          * producer/replay contract. */
         context->cflags &= ~CF_PCREL;
     }
+    if (complete && page_trace) {
+        scopt_sealed_observed_page(cpu, *context, canonical, page_ranges,
+                                   page_trace, page_keys, include_it);
+    }
     if (complete || (!ranges && !trace_path)) {
         complete = true;
         return;
@@ -1018,6 +1395,11 @@ static void scopt_sealed_pretranslate(CPUState *cpu, TCGTBCPUState *context)
     if (ranges && *ranges && trace_path && *trace_path &&
         tcg_supercache_loaded_max_end() && !access(trace_path, F_OK)) {
         complete = true;
+        return;
+    }
+    if (select_context && (context->flags != selected_flags ||
+                           context->cs_base != selected_cs_base ||
+                           (context->cflags & CF_COUNT_MASK))) {
         return;
     }
     if (!ranges || !*ranges || !trace_path || !*trace_path ||
@@ -1035,6 +1417,29 @@ static void scopt_sealed_pretranslate(CPUState *cpu, TCGTBCPUState *context)
     fprintf(trace, "scopt-sealed-coverage-v1 %" PRIx32 " %" PRIx64
             " %" PRIx32 "\n", context->flags, (uint64_t)context->cs_base,
             context->cflags);
+    if (observe_pages) {
+        if (!(context->cflags & CF_USE_ICOUNT)) {
+            error_report("context page coverage requires icount");
+            exit(EXIT_FAILURE);
+        }
+        g_autofree char *path = g_strconcat(trace_path, ".pages", NULL);
+        page_trace = fopen(path, "wx");
+        if (!page_trace) {
+            error_report("cannot create sealed page trace: %s", strerror(errno));
+            exit(EXIT_FAILURE);
+        }
+        canonical = *context;
+        page_ranges = g_strdupv(parts);
+        page_keys = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        fprintf(trace, "context-pages\n");
+    }
+    if (include_it) {
+        if (!(context->cflags & CF_USE_ICOUNT) || (context->cs_base & (UINT64_C(0xff) << 24))) {
+            error_report("Thumb IT coverage requires ordinary icount context");
+            exit(EXIT_FAILURE);
+        }
+        fprintf(trace, "thumb-it\n");
+    }
     for (char **part = parts; *part; part++) {
         unsigned long long start, end;
         char extra;
@@ -1044,50 +1449,15 @@ static void scopt_sealed_pretranslate(CPUState *cpu, TCGTBCPUState *context)
             error_report("invalid sealed ROM range '%s'", *part);
             exit(EXIT_FAILURE);
         }
+        if (include_it) {
+            scopt_sealed_it_range(cpu, *context, start, end, start, end);
+        }
         fprintf(trace, "range %llx %llx\n", start, end);
         for (vaddr pc = start; pc < end; pc += 2) {
             TCGTBCPUState query = *context;
-            TranslationBlock *tb;
-            hwaddr offset, length = 2;
-            MemoryRegion *mr = address_space_translate(&address_space_memory,
-                                                        pc, &offset, &length,
-                                                        false,
-                                                        MEMTXATTRS_UNSPECIFIED);
-
-            if (!memory_region_is_rom(mr) || length != 2) {
-                error_report("sealed entry 0x%" VADDR_PRIx
-                             " is not immutable mapped ROM", pc);
-                exit(EXIT_FAILURE);
-            }
             query.pc = pc;
-            tb = tb_lookup(cpu, query);
-            if (!tb) {
-                query.cflags |= CF_SCOPT_ONE_INSN;
-                mmap_lock();
-                tb = tb_gen_code(cpu, query);
-                mmap_unlock();
-            }
-            if (tb->pc != pc || tb->cflags != context->cflags ||
-                tb->flags != context->flags || tb->cs_base != context->cs_base ||
-                tb_page_addr0(tb) == (tb_page_addr_t)-1) {
-                error_report("sealed producer retained the wrong TB key at 0x%"
-                             VADDR_PRIx, pc);
-                exit(EXIT_FAILURE);
-            }
-            fprintf(trace, "tb %" PRIx64 " %" PRIx64 " %" PRIx64
-                    " %" PRIx32 " %" PRIx64 " %" PRIx32 " %u %u\n",
-                    (uint64_t)pc, (uint64_t)tb_page_addr0(tb),
-                    (uint64_t)tb_page_addr1(tb), tb->flags,
-                    (uint64_t)tb->cs_base, tb->cflags, tb->size, tb->icount);
-            /* Persist exhaustive coverage, then retire this deliberately
-             * tiny producer TB from the live lookup tables.  The workload
-             * that follows can therefore capture its ordinary multi-insn
-             * hot TBs under the same key.  On sealed replay the newest hot
-             * duplicate wins, while the exhaustive one-insn record remains
-             * the fail-closed fallback for every other declared entry. */
-            mmap_lock();
-            tb_phys_invalidate(tb, -1);
-            mmap_unlock();
+            scopt_rom_halfword(pc);
+            scopt_sealed_singleton(cpu, query, trace, select_context);
         }
     }
     if (fprintf(trace, "end\n") < 0 || fclose(trace)) {
@@ -1180,8 +1550,19 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             if (last_tb && likely(!scp_active)) {
                 uintptr_t addr = tcg_supercache_chain_target(last_tb, tb);
 
+#ifndef CONFIG_USER_ONLY
+                bool track = false;
+                if (addr && !fw_bl_install(cpu, last_tb, tb, tb_exit, s.pc, &track)) {
+                    addr = 0;
+                }
+#endif
                 if (addr) {
                     bool installed = tb_add_jump(last_tb, tb_exit, tb, addr);
+#ifndef CONFIG_USER_ONLY
+                    if (installed && track) {
+                        fw_bl_record(last_tb, tb_exit);
+                    }
+#endif
 
                     if (unlikely(tcg_sc7_stats_active)) {
                         tcg_supercache_note_chain_result(last_tb, tb,
@@ -1269,6 +1650,9 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
         /* Check mandatory TCGCPUOps handlers */
         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
 #ifndef CONFIG_USER_ONLY
+        if (tcg_fw_bl_enabled()) {
+            cpu_add_breakpoint_notifier(&fw_bl_breakpoint_notifier);
+        }
         assert(tcg_ops->cpu_exec_halt);
         assert(tcg_ops->cpu_exec_interrupt);
         assert(tcg_ops->cpu_exec_reset);

@@ -3280,6 +3280,30 @@ int tcg_get_unused_goto_tb_slot(void)
     return -1;
 }
 
+/* Generate exactly the normal slot and tagged dispatcher reset. The backend
+ * identifies this slot by a NOP on its cold side, outside the linked path. */
+bool tcg_promote_fw_bl(TranslationBlock *tb, TCGOp *call, TCGOp *go)
+{
+#if defined(__x86_64__) && !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_USER_ONLY)
+    if (!call || go->opc != INDEX_op_goto_ptr || QTAILQ_PREV(go, link) != call ||
+        call->opc != INDEX_op_call || tcg_call_func(call) != helper_lookup_tb_ptr ||
+        TCGOP_CALLO(call) != 1 || call->args[0] != go->args[0] ||
+        (tcg_ctx->goto_tb_issue_mask & 1)) {
+        return false;
+    }
+    tcg_ctx->emit_before_op = call;
+    tcg_gen_goto_tb_plugin(0);
+    QTAILQ_PREV(call, link)->args[0] = 2; /* marked slot zero */
+    tcg_gen_exit_tb(tb, 0);
+    tcg_ctx->emit_before_op = NULL;
+    tcg_op_remove(tcg_ctx, go);
+    tcg_op_remove(tcg_ctx, call);
+    return true;
+#else
+    return false;
+#endif
+}
+
 void tcg_gen_lookup_and_goto_ptr(void)
 {
     TCGv_ptr ptr;

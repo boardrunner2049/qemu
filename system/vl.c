@@ -3780,6 +3780,10 @@ void qemu_init(int argc, char **argv)
      * Note: uses machine properties such as kernel-irqchip, must run
      * after qemu_apply_machine_options.
      */
+    if (icount_opts && (getenv("QEMU_SCOPT_SEALED_RANGES") ||
+                        g_strcmp0(getenv("QEMU_SC_SEALED"), "icount") == 0)) {
+        qemu_plugin_preload_list(&plugin_list, &error_fatal);
+    }
     configure_accelerators(argv[0]);
     phase_advance(PHASE_ACCEL_CREATED);
 

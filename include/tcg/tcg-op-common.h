@@ -66,6 +66,7 @@ void tcg_gen_goto_tb(unsigned idx);
 
 /* Late plugin injection has already passed plugin cleanup markers. */
 void tcg_gen_goto_tb_plugin(unsigned idx);
+bool tcg_promote_fw_bl(TranslationBlock *tb, TCGOp *call, TCGOp *go);
 
 /* Return an unclaimed outgoing slot, or -1 if both are owned. */
 int tcg_get_unused_goto_tb_slot(void);

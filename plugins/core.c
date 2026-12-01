@@ -395,6 +395,11 @@ void plugin_register_inline_op_on_entry(GArray **arr,
     dyn_cb->inline_insn = inline_cb;
 }
 
+unsigned int qemu_plugin_fastdyn_callback_effects(void)
+{
+    return QEMU_PLUGIN_CB_PRESERVES_TB_KEY;
+}
+
 void plugin_register_dyn_cb__udata(GArray **arr,
                                    qemu_plugin_vcpu_udata_cb_t cb,
                                    enum qemu_plugin_cb_flags flags,
@@ -411,13 +416,15 @@ void plugin_register_dyn_cb__udata(GArray **arr,
                               dh_typemask(i32, 1) |
                               dh_typemask(ptr, 2))
     };
-    assert(((unsigned)flags & (~(QEMU_PLUGIN_CB_RW_CFI))) < ARRAY_SIZE(info));
+    unsigned int regs = flags & ~(QEMU_PLUGIN_CB_RW_CFI |
+                                  QEMU_PLUGIN_CB_PRESERVES_TB_KEY);
+    assert(regs < ARRAY_SIZE(info));
 
     struct qemu_plugin_dyn_cb *dyn_cb = plugin_get_dyn_cb(arr);
     struct qemu_plugin_regular_cb regular_cb = { .f.vcpu_udata = cb,
 												 .rw = flags,
                                                  .userp = udata,
-                                                 .info = &info[flags & (~(QEMU_PLUGIN_CB_RW_CFI))] };
+                                                 .info = &info[regs] };
     dyn_cb->type = PLUGIN_CB_REGULAR;
     dyn_cb->regular = regular_cb;
 }

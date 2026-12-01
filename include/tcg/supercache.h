@@ -13,6 +13,7 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
                               unsigned max_threads);
 bool tcg_supercache_enabled(void);
 bool tcg_supercache_sealed(void);
+bool tcg_supercache_sealed_icount(void);
 uint32_t tcg_supercache_normalize_cflags(uint32_t cflags);
 void *tcg_supercache_buffer(void);
 uint64_t tcg_supercache_loaded_max_end(void);
@@ -76,6 +77,11 @@ static inline void tcg_supercache_configure(const char *path, bool flat,
 }
 
 static inline bool tcg_supercache_enabled(void)
+{
+    return false;
+}
+
+static inline bool tcg_supercache_sealed_icount(void)
 {
     return false;
 }

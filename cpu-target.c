@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/fw-direct-bl.h"
 #include "cpu.h"
 #include "system/accel-ops.h"
 #include "system/cpus.h"
@@ -38,6 +39,9 @@ void cpu_single_step(CPUState *cpu, int enabled)
 {
     if (cpu->singlestep_enabled != enabled) {
         cpu->singlestep_enabled = enabled;
+        if (enabled) {
+            tcg_fw_bl_debug_changed(cpu);
+        }
 
 #if !defined(CONFIG_USER_ONLY)
         const AccelOpsClass *ops = cpus_get_accel();

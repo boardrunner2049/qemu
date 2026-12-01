@@ -7,6 +7,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/fw-direct-bl.h"
 #include "qemu/error-report.h"
 #include "tcg/supercache.h"
 #include "tcg/sc-capture.h"
@@ -123,6 +124,8 @@ static struct {
     bool initialized;
     bool flat;
     bool sealed;
+    bool sealed_icount;
+    uint64_t sealed_deadline_singletons;
     bool user_trusted;
     bool immutable_firmware;
     uint64_t record_checksum_checks;
@@ -161,6 +164,17 @@ static uint32_t record_checksum(const SupercacheRecord *record)
  * covers QEMU, shared libraries, and loaded plugins, whose addresses may be
  * embedded directly in generated code.
  */
+static bool fw_bl_marked(const void *code, uint64_t size, const uint16_t reset[2])
+{
+    for (int i = 0; i < 2; i++) {
+        if (reset[i] != TB_JMP_OFFSET_INVALID && reset[i] + FW_BL_NOP_LEN <= size &&
+            !memcmp((const uint8_t *)code + reset[i], FW_BL_RESET_NOP, FW_BL_NOP_LEN)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint64_t runtime_signature(void)
 {
     g_autofree char *maps = NULL;
@@ -168,6 +182,10 @@ static uint64_t runtime_signature(void)
     struct stat st;
     uint64_t hash = SUPERCACHE_FNV_OFFSET;
 
+    if (tcg_fw_bl_enabled()) {
+        const char tag[] = "public-direct-bl-1";
+        hash = hash_bytes(hash, tag, sizeof(tag));
+    }
     if (stat("/proc/self/exe", &st) == 0) {
         hash = hash_bytes(hash, &st.st_dev, sizeof(st.st_dev));
         hash = hash_bytes(hash, &st.st_ino, sizeof(st.st_ino));
@@ -347,6 +365,10 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
     const char *sealed_skip_irq = getenv("QEMU_SC_SEALED_SKIP_IRQ");
 
     if (!path) {
+        if (sealed && !strcmp(sealed, "icount")) {
+            error_report("QEMU_SC_SEALED=icount requires a supercache file");
+            exit(EXIT_FAILURE);
+        }
         /* Let capture/profile reject their switch without a supercache. */
         scc_configure_from_env();
         scp_configure_from_env();
@@ -363,12 +385,17 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
     supercache.path = g_canonicalize_filename(path, NULL);
     supercache.configured = true;
     supercache.flat = flat;
-    if (sealed && strcmp(sealed, "1")) {
-        error_report("QEMU_SC_SEALED must be exactly 1 when set");
+    supercache.sealed_icount = sealed && !strcmp(sealed, "icount");
+    if (sealed && strcmp(sealed, "1") && !supercache.sealed_icount) {
+        error_report("QEMU_SC_SEALED must be 1 or icount when set");
         exit(EXIT_FAILURE);
     }
     if (sealed_skip_irq && strcmp(sealed_skip_irq, "1")) {
         error_report("QEMU_SC_SEALED_SKIP_IRQ must be exactly 1 when set");
+        exit(EXIT_FAILURE);
+    }
+    if (supercache.sealed_icount && (sealed_skip_irq || flat)) {
+        error_report("sealed icount requires full TB entry and recovery metadata");
         exit(EXIT_FAILURE);
     }
     if (sealed_skip_irq && !sealed) {
@@ -402,6 +429,11 @@ bool tcg_supercache_enabled(void)
 bool tcg_supercache_sealed(void)
 {
     return supercache.initialized && supercache.sealed;
+}
+
+bool tcg_supercache_sealed_icount(void)
+{
+    return supercache.initialized && supercache.sealed_icount;
 }
 
 uint32_t tcg_supercache_normalize_cflags(uint32_t cflags)
@@ -976,6 +1008,7 @@ static struct {
     Sc7MemberEntry *members;
     Sc7EdgeEntry *edges;
     bool *region_admitted;
+    bool *direct_bl_member;
     bool *member_prepared;
     /*
      * Trusted only: sc7_verify_poll_entries proved that the entry member's
@@ -1242,6 +1275,7 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
                           h.n_members * sizeof(Sc7MemberEntry),
                           h.n_edges * sizeof(Sc7EdgeEntry));
     sc7.region_admitted = g_new0(bool, h.n_regions + 1);
+    sc7.direct_bl_member = g_new0(bool, h.n_regions + 1);
     sc7.region_poll_entry_ok = g_new0(bool, h.n_regions + 1);
     sc7.member_prepared = g_new0(bool, h.n_members + 1);
     sc7.private_tbs = g_new0(TranslationBlock *, h.n_members + 1);
@@ -1343,6 +1377,13 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
             sc7_die("member %u has invalid descriptor/code/search bounds", i);
         }
         sc7.source_index[i] = src;
+        if (tcg_fw_bl_enabled()) {
+            const SupercacheRecord *public = &supercache.entries[src].record;
+            if (fw_bl_marked((uint8_t *)supercache.buffer + public->tc_offset,
+                             public->tc_size, public->jmp_reset_offset)) {
+                sc7.direct_bl_member[m->region_index] = true;
+            }
+        }
         if (!sc7_region_aliases(trusted, r) || i == r->first_member) {
             occupied[next_occupied++] =
                 (Sc7Span) { m->tb_offset, descriptor_end };
@@ -1470,6 +1511,10 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
         sc7.trusted_tbs = g_hash_table_new(g_direct_hash, g_direct_equal);
     }
     sc7.header = h;
+    if (trusted && supercache.sealed_icount) {
+        error_report("sealed icount requires regions with complete TB entry prefixes");
+        exit(EXIT_FAILURE);
+    }
     sc7.trusted = trusted;
     sc7.composed = composed;
     sc7.loaded = true;
@@ -1814,6 +1859,11 @@ static void sc7_write_stats(void)
     g_string_append(j, "  \"schema\": \"qemu-sc-v7-stats@1\",\n");
     g_string_append_printf(j, "  \"loaded\": %s,\n",
                            sc7.loaded ? "true" : "false");
+    g_string_append_printf(j, "  \"sealed_runtime\": \"%s\",\n",
+                           supercache.sealed_icount ? "icount" :
+                           supercache.sealed ? "legacy" : "off");
+    g_string_append_printf(j, "  \"sealed_deadline_singletons\": %" PRIu64 ",\n",
+                           supercache.sealed_deadline_singletons);
     g_string_append_printf(j, "  \"user_trusted_input\": %s,\n"
                            "  \"immutable_firmware\": %s,\n"
                            "  \"public_record_checksum_checks\": %" PRIu64 ",\n",
@@ -2506,6 +2556,11 @@ static void sc6_try_arm(CPUState *cpu, uint32_t li)
     if (l->armed || l->disarmed_epoch || !R || !G) {
         return;
     }
+    if (tcg_fw_bl_enabled() &&
+        (fw_bl_marked(R->tc.ptr, R->tc.size, R->jmp_reset_offset) ||
+         fw_bl_marked(G->tc.ptr, G->tc.size, G->jmp_reset_offset))) {
+        return;
+    }
     why = sc6_arm_conditions(cpu, R, G, s->e.target_vaddr);
     if (why != SC6_REFUSE__COUNT) {
         sc6.st.refused[why]++;
@@ -2668,6 +2723,7 @@ void tcg_supercache_mapping_changed(CPUState *cpu)
 {
     uint32_t cleared;
 
+    tcg_fw_bl_mapping_changed(cpu);
     if (unlikely(sc7.loaded)) {
         sc7_mapping_changed(cpu);
     }
@@ -2702,6 +2758,7 @@ static void sc6_disarm_all_work(CPUState *cpu, run_on_cpu_data data)
  */
 void tcg_supercache_v6_one_insn_per_tb(void)
 {
+    tcg_fw_bl_debug_changed(first_cpu);
     sc6.st.forbid_requests++;
     sc6_forbid(SC6_FORBID_ONE_INSN);
     if (supercache.initialized && sc6.loaded && first_cpu) {
@@ -3397,6 +3454,10 @@ static TranslationBlock *sc7_try_region(CPUState *cpu, uint32_t source)
             sc7_source_index(region->source_tb_offset) != source) {
             continue;
         }
+        /* Internal private edges bypass the public slot retirement hook. */
+        if (sc7.direct_bl_member[ri]) {
+            return NULL;
+        }
         if (sc7.trusted) {
             TranslationBlock *entry;
 
@@ -3785,6 +3846,16 @@ static void write_restore_stats(void)
     write_restore_counts(f, &restore_all);
     fputs(",\"benchmark\":", f);
     write_restore_counts(f, &restore_benchmark);
+    if (tcg_fw_bl_enabled()) {
+        unsigned excluded = 0;
+        if (sc7.direct_bl_member) {
+            for (uint32_t i = 0; i < sc7.header.n_regions; i++) {
+                excluded += sc7.direct_bl_member[i];
+            }
+        }
+        fprintf(f, ",\"direct_bl_links_installed\":%" PRIu64
+                ",\"direct_bl_regions_excluded\":%u", tcg_fw_bl_install_count(), excluded);
+    }
     fputs("}\n", f);
     fclose(f);
 }
@@ -3973,7 +4044,7 @@ static bool second_page_matches(CPUState *cpu, TCGTBCPUState state,
 
 static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
                                       const SupercacheKey *key,
-                                      SupercacheEntry *entry)
+                                      SupercacheEntry *entry, bool allow_regions)
 {
     SupercacheRecord *r = &entry->record;
     SupercacheKey candidate_key = record_key(r);
@@ -3984,7 +4055,7 @@ static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
     if (!key_equal(key, &candidate_key) || entry->invalid) {
         return NULL;
     }
-    if (unlikely(sc7.loaded && sc7.trusted)) {
+    if (unlikely(sc7.loaded && sc7.trusted && allow_regions)) {
         TranslationBlock *private_entry = sc7_try_region(
             cpu, entry - supercache.entries);
 
@@ -4002,7 +4073,7 @@ static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
     if (!sc7.trusted && !supercache.sealed && !guest_code_matches(r)) {
         return NULL;
     }
-    if (unlikely(sc7.loaded && !sc7.trusted)) {
+    if (unlikely(sc7.loaded && !sc7.trusted && allow_regions)) {
         TranslationBlock *private_entry = sc7_try_region(cpu,
             entry - supercache.entries);
 
@@ -4017,7 +4088,11 @@ static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
     tb->cflags = r->cflags;
     tb->size = r->guest_size;
     tb->icount = r->icount;
-    if (supercache.sealed) {
+    if (supercache.sealed_icount && !(r->cflags & CF_USE_ICOUNT)) {
+        error_report("sealed icount record lacks CF_USE_ICOUNT");
+        exit(EXIT_FAILURE);
+    }
+    if (supercache.sealed && !supercache.sealed_icount) {
         uint8_t *code = (uint8_t *)supercache.buffer + r->tc_offset;
         uint32_t limit = MIN(r->tc_size, 64u);
         bool body_boundary = false;
@@ -4115,9 +4190,9 @@ static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
 
     /* Publish the key into QEMU's fast guest-key table, code-page lists,
      * and host-address index.  Sealed TBs carry their checked exact key; the
-     * host index is also used by plugin attribution, and cpu_io_recompile
-     * separately rejects sealed recovery, so indexing does not weaken the
-     * no-recovery contract. */
+     * host index supports plugin attribution and precise icount recovery.
+     * Legacy sealed mode rejects an I/O rewind; sealed icount requires
+     * an exact cached record for the re-executed instruction. */
     tcg_tb_insert(tb);
     linked = tb_supercache_link(tb);
     if (linked != tb) {
@@ -4192,15 +4267,39 @@ TranslationBlock *tcg_supercache_lookup(CPUState *cpu, TCGTBCPUState state,
     }
     for (link = flat_link; link; link = supercache.entries[link - 1].flat_next) {
         tb = lookup_entry(cpu, state, &key,
-                          &supercache.entries[link - 1]);
+                          &supercache.entries[link - 1], true);
         if (tb) {
             return tb;
         }
     }
 
-    /* Sealed mode declares the direct PC index complete for one exact
-     * translation context.  Falling through to the generic hash or JIT
-     * would silently weaken that contract. */
+    /* A plain icount deadline caps the number of guest instructions that
+     * may execute. QEMU already allows a shorter TB at a branch. The
+     * canonical single-instruction public TB is within any positive cap,
+     * retains the ordinary decrement/IRQ prefix and cannot overrun it.
+     * Rewind, stepping, no-IRQ and instrumented modes require exact keys. */
+    if (supercache.sealed_icount && (key.cflags & CF_COUNT_MASK) &&
+        (key.cflags & ~(CF_COUNT_MASK | CF_CLUSTER_MASK)) == CF_USE_ICOUNT) {
+        SupercacheKey one = key;
+
+        one.cflags &= ~CF_COUNT_MASK;
+        state.cflags = one.cflags;
+        for (link = flat_link; link; link = supercache.entries[link - 1].flat_next) {
+            SupercacheEntry *entry = &supercache.entries[link - 1];
+            if (entry->record.icount == 1) {
+                tb = lookup_entry(cpu, state, &one, entry, false);
+                if (tb) {
+                    supercache.sealed_deadline_singletons++;
+                    return tb;
+                }
+            }
+        }
+        state.cflags = key.cflags;
+    }
+
+    /* Every sealed transfer must resolve in the precompiled record set.
+     * A missing context or special-mode record is fatal even if another
+     * translation of this guest PC is present. */
     if (supercache.sealed) {
         error_report("sealed supercache miss at pc=0x%" PRIx64
                      " flags=0x%" PRIx32 " cs_base=0x%" PRIx64
@@ -4217,7 +4316,7 @@ TranslationBlock *tcg_supercache_lookup(CPUState *cpu, TCGTBCPUState state,
             continue;
         }
         tb = lookup_entry(cpu, state, &key,
-                          &supercache.entries[link - 1]);
+                          &supercache.entries[link - 1], true);
         if (tb) {
             return tb;
         }

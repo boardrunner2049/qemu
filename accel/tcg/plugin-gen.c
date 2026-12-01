@@ -20,6 +20,7 @@
  * or remove them if they have no requests.
  */
 #include "qemu/osdep.h"
+#include "exec/fw-direct-bl.h"
 #include "qemu/plugin.h"
 #include "qemu/log.h"
 #include "tcg/tcg.h"
@@ -873,6 +874,46 @@ void plugin_gen_insn_end(void)
     tcg_gen_plugin_cb(PLUGIN_GEN_AFTER_INSN);
 }
 
+/* Keep every callback in its original position. A FastDyn virtual marked
+ * '*' exits the TB before the guest instruction. A returning virtual also
+ * needs a translated-state proof: an opaque callback can write xPSR or
+ * FP state even when it promises to leave the PC alone. */
+static bool fw_bl_callbacks_preserve_key(const GArray *callbacks)
+{
+    for (unsigned i = 0; callbacks && i < callbacks->len; i++) {
+        const struct qemu_plugin_dyn_cb *cb =
+            &g_array_index(callbacks, struct qemu_plugin_dyn_cb, i);
+        switch (cb->type) {
+        case PLUGIN_CB_REGULAR:
+            if ((cb->regular.rw & QEMU_PLUGIN_CB_RW_CFI) ||
+                !(cb->regular.rw & QEMU_PLUGIN_CB_PRESERVES_TB_KEY)) {
+                return false;
+            }
+            break;
+        case PLUGIN_CB_INLINE_ADD_U64:
+        case PLUGIN_CB_INLINE_STORE_U64:
+        case PLUGIN_CB_INLINE_LOG_REG:
+            break;
+        case PLUGIN_CB_INLINE_CONST_REG:
+            if (cb->inline_insn.imm >= 15) {
+                return false;
+            }
+            break;
+        case PLUGIN_CB_INLINE_UPDATE_REG: {
+            const UpdateEntry *entry = cb->inline_insn.entry.data;
+            if (!entry || entry->type != TARGET_REGISTER || cb->inline_insn.imm >= 15 ||
+                (entry->value_type != VALUE_IMMEDIATE && entry->value_type != VALUE_REGISTER)) {
+                return false;
+            }
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
 /*
  * There are cases where we never get to finalise a translation - for
  * example a page fault during translation. As a result we shouldn't
@@ -889,6 +930,19 @@ void plugin_gen_tb_end(CPUState *cpu, size_t num_insns)
 
     /* collect instrumentation requests */
     qemu_plugin_tb_trans_cb(cpu, ptb);
+
+    if (tcg_fw_bl_pending()) {
+        if (!fw_bl_callbacks_preserve_key(ptb->cbs)) {
+            tcg_fw_bl_cancel();
+        }
+        for (size_t i = 0; tcg_fw_bl_pending() && i < ptb->n; i++) {
+            struct qemu_plugin_insn *insn = g_ptr_array_index(ptb->insns, i);
+            if (!fw_bl_callbacks_preserve_key(insn->insn_cbs) ||
+                (insn->mem_cbs && insn->mem_cbs->len)) {
+                tcg_fw_bl_cancel();
+            }
+        }
+    }
 
     /* inject the instrumentation at the appropriate places */
     plugin_gen_inject(ptb);

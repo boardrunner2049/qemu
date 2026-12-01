@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/fw-direct-bl.h"
 
 /* Define to jump the ELF file used to communicate with GDB.  */
 #undef DEBUG_JIT
@@ -7035,6 +7036,15 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             tcg_out_exit_tb(s, op->args[0]);
             break;
         case INDEX_op_goto_tb:
+#if defined(__x86_64__) && !defined(CONFIG_TCG_INTERPRETER)
+            if (op->args[0] == 2) {
+                tcg_out_goto_tb(s, 0);
+                for (size_t byte = 0; byte < FW_BL_NOP_LEN; byte++) {
+                    tcg_out8(s, (uint8_t)FW_BL_RESET_NOP[byte]);
+                }
+                break;
+            }
+#endif
             tcg_out_goto_tb(s, op->args[0]);
             break;
         case INDEX_op_br:

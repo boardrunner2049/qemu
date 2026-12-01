@@ -52,6 +52,7 @@ static inline void qemu_plugin_add_opts(void)
 }
 
 void qemu_plugin_opt_parse(const char *optstr, QemuPluginList *head);
+void qemu_plugin_preload_list(QemuPluginList *head, Error **errp);
 int qemu_plugin_load_list(QemuPluginList *head, Error **errp);
 
 union qemu_plugin_cb_sig {
@@ -232,6 +233,9 @@ static inline void qemu_plugin_opt_parse(const char *optstr,
     error_report("plugin interface not enabled in this build");
     exit(1);
 }
+
+static inline void qemu_plugin_preload_list(QemuPluginList *head, Error **errp)
+{ }
 
 static inline int qemu_plugin_load_list(QemuPluginList *head, Error **errp)
 {

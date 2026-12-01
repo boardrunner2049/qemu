@@ -142,6 +142,7 @@ void scc_tb_end(const TCGContext *s, const TranslationBlock *tb,
 /* H16a: tcg_func_start(); gate: scc_active. */
 void scc_translate_begin(void);
 /* H16: target/arm gen_goto_tb(); gate: scc_active. */
+void scc_promote_direct_bl(uint64_t dest_vaddr, int insn_idx);
 void scc_static_exit(unsigned slot, uint64_t dest_vaddr, bool direct,
                      int insn_idx);
 

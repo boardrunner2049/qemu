@@ -606,6 +606,9 @@ extern CPUTailQ cpus_queue;
 #define CPU_FOREACH_SAFE(cpu, next_cpu) \
     QTAILQ_FOREACH_SAFE_RCU(cpu, &cpus_queue, node, next_cpu)
 
+struct Notifier;
+void cpu_add_breakpoint_notifier(struct Notifier *notifier);
+
 extern __thread CPUState *current_cpu;
 
 /**

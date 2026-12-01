@@ -19,6 +19,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 #include "qemu/osdep.h"
+#include "exec/fw-direct-bl.h"
 
 #include "translate.h"
 #include "translate-a32.h"
@@ -3019,7 +3020,7 @@ static void gen_goto_ptr(void)
  * cpu_loop_exec. Any live exit_requests will be processed as we
  * enter the next TB.
  */
-static void gen_goto_tb(DisasContext *s, int n, target_long diff)
+static void gen_goto_tb(DisasContext *s, int n, target_long diff, bool direct_bl)
 {
 #ifndef CONFIG_USER_ONLY
     if (unlikely(scc_active)) {
@@ -3049,12 +3050,23 @@ static void gen_goto_tb(DisasContext *s, int n, target_long diff)
     } else {
         gen_update_pc(s, diff);
         gen_goto_ptr();
+#ifndef CONFIG_USER_ONLY
+        /* Only the normal direct-branch path is eligible. DISAS_UPDATE_*
+         * and single-step use different exits in gen_jmp_tb. */
+        if (direct_bl && n == 0 && s->base.num_insns == 1 &&
+            !s->condexec_mask && !s->eci &&
+            (tb_cflags(s->base.tb) & ~(CF_CLUSTER_MASK | CF_PCREL)) == CF_USE_ICOUNT &&
+            tcg_last_op()->opc == INDEX_op_goto_ptr &&
+            tcg_fw_bl_translation(current_cpu, s->base.pc_first, s->pc_curr + diff)) {
+            tcg_fw_bl_mark(tcg_last_op(), s->pc_curr + diff, s->base.num_insns - 1);
+        }
+#endif
     }
     s->base.is_jmp = DISAS_NORETURN;
 }
 
 /* Jump, specifying which TB number to use if we gen_goto_tb() */
-static void gen_jmp_tb(DisasContext *s, target_long diff, int tbno)
+static void gen_jmp_tb(DisasContext *s, target_long diff, int tbno, bool direct_bl)
 {
     if (unlikely(s->ss_active)) {
         /* An indirect jump so that we still trigger the debug exception.  */
@@ -3075,7 +3087,7 @@ static void gen_jmp_tb(DisasContext *s, target_long diff, int tbno)
          *    gen_jmp();
          * on the second call to gen_jmp().
          */
-        gen_goto_tb(s, tbno, diff);
+        gen_goto_tb(s, tbno, diff, direct_bl);
         break;
     case DISAS_UPDATE_NOCHAIN:
     case DISAS_UPDATE_EXIT:
@@ -3099,7 +3111,7 @@ static void gen_jmp_tb(DisasContext *s, target_long diff, int tbno)
 
 static inline void gen_jmp(DisasContext *s, target_long diff)
 {
-    gen_jmp_tb(s, diff, 0);
+    gen_jmp_tb(s, diff, 0, false);
 }
 
 static inline void gen_mulxy(TCGv_i32 t0, TCGv_i32 t1, int x, int y)
@@ -7098,7 +7110,7 @@ static bool trans_B_cond_thumb(DisasContext *s, arg_ci *a)
 static bool trans_BL(DisasContext *s, arg_i *a)
 {
     gen_pc_plus_diff(s, cpu_R[14], curr_insn_len(s) | s->thumb);
-    gen_jmp(s, jmp_diff(s, a->imm));
+    gen_jmp_tb(s, jmp_diff(s, a->imm), 0, s->thumb && tcg_fw_bl_enabled());
     return true;
 }
 
@@ -7280,7 +7292,7 @@ static bool trans_WLS(DisasContext *s, arg_WLS *a)
          * when we take this upcoming exit from this TB, so gen_jmp_tb() is OK.
          */
     }
-    gen_jmp_tb(s, curr_insn_len(s), 1);
+    gen_jmp_tb(s, curr_insn_len(s), 1, false);
 
     set_disas_label(s, nextlabel);
     gen_jmp(s, jmp_diff(s, a->imm));
@@ -7399,7 +7411,7 @@ static bool trans_LE(DisasContext *s, arg_LE *a)
         store_cpu_field(tcg_constant_i32(4), v7m.ltpsize);
     }
     /* End TB, continuing to following insn */
-    gen_jmp_tb(s, curr_insn_len(s), 1);
+    gen_jmp_tb(s, curr_insn_len(s), 1, false);
     return true;
 }
 
@@ -8710,7 +8722,7 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
         switch (dc->base.is_jmp) {
         case DISAS_NEXT:
         case DISAS_TOO_MANY:
-            gen_goto_tb(dc, 1, curr_insn_len(dc));
+            gen_goto_tb(dc, 1, curr_insn_len(dc), false);
             break;
         case DISAS_UPDATE_NOCHAIN:
             gen_update_pc(dc, curr_insn_len(dc));
@@ -8762,7 +8774,7 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
             gen_update_pc(dc, curr_insn_len(dc));
             gen_singlestep_exception(dc);
         } else {
-            gen_goto_tb(dc, 1, curr_insn_len(dc));
+            gen_goto_tb(dc, 1, curr_insn_len(dc), false);
         }
     }
 }

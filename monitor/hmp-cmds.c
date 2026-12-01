@@ -14,6 +14,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/fw-direct-bl.h"
 #include "system/address-spaces.h"
 #include "system/ioport.h"
 #include "exec/gdbstub.h"
@@ -275,6 +276,8 @@ void hmp_log(Monitor *mon, const QDict *qdict)
 
     if (!qemu_set_log(mask, &err)) {
         error_report_err(err);
+    } else if (mask & CPU_LOG_TB_NOCHAIN) {
+        tcg_fw_bl_debug_changed(first_cpu);
     }
 }
 
