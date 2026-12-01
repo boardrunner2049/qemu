@@ -91,6 +91,7 @@ typedef struct SupercacheEntry {
     uint32_t next;
     uint32_t flat_next;
     bool used;
+    bool deadline_host_only;
     bool invalid;
 } SupercacheEntry;
 
@@ -319,6 +320,7 @@ static void index_record(const SupercacheRecord *record, bool used)
     entry = &supercache.entries[supercache.entry_count];
     entry->record = *record;
     entry->used = used;
+    entry->deadline_host_only = false;
     key = record_key(record);
     bucket = key_hash(&key) & (supercache.bucket_count - 1);
     entry->next = supercache.buckets[bucket];
@@ -3116,6 +3118,7 @@ void tcg_supercache_runtime_reset(void)
     if (supercache.initialized) {
         for (uint32_t i = 0; i < supercache.entry_count; i++) {
             supercache.entries[i].used = false;
+            supercache.entries[i].deadline_host_only = false;
             supercache.entries[i].invalid = false;
         }
         sc6_runtime_reset();                        /* Q6 */
@@ -4092,8 +4095,13 @@ static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
         }
     }
     tb = (TranslationBlock *)((uint8_t *)supercache.buffer + r->tb_offset);
-    if (entry->used) {
-        return (supercache.flat || supercache.sealed) ? tb : NULL;
+    if (entry->used || entry->deadline_host_only) {
+        if (tb_cflags(tb) & CF_INVALID) {
+            return NULL;
+        }
+        if (entry->used || !allow_regions) {
+            return (supercache.flat || supercache.sealed) ? tb : NULL;
+        }
     }
     if (!supercache.sealed && !second_page_matches(cpu, state, r)) {
         return NULL;
@@ -4110,6 +4118,13 @@ static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
         }
     }
 
+    /* A previous bounded lookup may have initialized the descriptor solely
+     * for precise host-PC recovery. Ordinary lookup first gets its normal
+     * opportunity to select a safe SC7 region, then promotes this descriptor
+     * without rehydrating the plugin or inserting its host interval twice. */
+    if (entry->deadline_host_only) {
+        goto publish_guest_key;
+    }
     tb->pc = r->pc;
     tb->cs_base = r->cs_base;
     tb->flags = r->flags;
@@ -4211,8 +4226,8 @@ static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
     }
     flush_idcache_range((uintptr_t)tb->tc.ptr,
                         (uintptr_t)tb->tc.ptr, tb->tc.size);
-    entry->used = true;
     if (supercache.flat) {
+        entry->used = true;
         return tb;
     }
 
@@ -4222,11 +4237,22 @@ static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
      * Legacy sealed mode rejects an I/O rewind; sealed icount requires
      * an exact cached record for the re-executed instruction. */
     tcg_tb_insert(tb);
+    if (!allow_regions) {
+        /* This singleton satisfies a deadline but owns no unbounded guest
+         * key. The ordinary translation or region keeps its dispatch entry. */
+        entry->deadline_host_only = true;
+        return tb;
+    }
+publish_guest_key:
     linked = tb_supercache_link(tb);
     if (linked != tb) {
-        tcg_tb_remove(tb);
+        if (!entry->deadline_host_only) {
+            tcg_tb_remove(tb);
+        }
         return linked;
     }
+    entry->used = true;
+    entry->deadline_host_only = false;
     /*
      * Sealed B3 (sc6 extension) activates exactly as unsealed: live R/G
      * arm SPEC links into variants (tcg_tb_insert region tree only, never

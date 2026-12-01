@@ -474,7 +474,7 @@ tb_lookup(CPUState *cpu, TCGTBCPUState s)
             goto hit;
         }
         tb = tb_htable_lookup(cpu, s);
-        if (tb) {
+        if (tb && tb_cflags(tb) == s.cflags) {
             tb_fw_store(jc, s.pc, tb);
         }
         return tb;
@@ -491,8 +491,8 @@ tb_lookup(CPUState *cpu, TCGTBCPUState s)
     }
 
     tb = tb_htable_lookup(cpu, s);
-    if (tb == NULL) {
-        return NULL;
+    if (!tb || tb_cflags(tb) != s.cflags) {
+        return tb;
     }
 
     jc->array[hash].pc = s.pc;
@@ -1497,6 +1497,31 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             } else {
                 cpu->cflags_next_tb = -1;
                 s.cflags = tcg_supercache_normalize_cflags(s.cflags);
+#ifndef CONFIG_USER_ONLY
+                if (tcg_supercache_sealed_icount() && (s.cflags & CF_COUNT_MASK) &&
+                    (s.cflags & ~(CF_COUNT_MASK | CF_CLUSTER_MASK)) == CF_USE_ICOUNT) {
+                    /* A one-shot deadline can use a shorter immutable TB.
+                     * Do not install a link to or from that override. */
+                    if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
+                        break;
+                    }
+                    tb = tb_lookup(cpu, s);
+                    if (!tb || !tb->icount || tb->icount > (s.cflags & CF_COUNT_MASK)) {
+                        error_report("sealed icount deadline has no translation within its budget");
+                        exit(EXIT_FAILURE);
+                    }
+                    if (unlikely(scp_active)) {
+                        scp_dispatch(cpu, tb, s.pc);
+                    }
+                    cpu_loop_exec_tb(cpu, tb, s.pc, &last_tb, &tb_exit);
+                    if (last_tb) {
+                        tcg_supercache_loop_return(last_tb, tb_exit);
+                    }
+                    last_tb = NULL;
+                    align_clocks(sc, cpu);
+                    continue;
+                }
+#endif
             }
 
 #ifndef CONFIG_USER_ONLY
