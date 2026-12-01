@@ -60,3 +60,8 @@ const struct qemu_plugin_span_api *qemu_plugin_get_span_api(void)
 {
     return NULL;
 }
+
+const struct qemu_plugin_capture_api *qemu_plugin_get_capture_api(void)
+{
+    return NULL;
+}

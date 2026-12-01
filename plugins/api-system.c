@@ -334,3 +334,84 @@ const struct qemu_plugin_span_api *qemu_plugin_get_span_api(void)
     };
     return &api;
 }
+
+#include "qemu/plugin-capture.h"
+#include "exec/gdbstub.h"
+
+static __thread bool capture_active, capture_locked;
+
+static bool capture_begin(void)
+{
+    if (!current_cpu || current_cpu != first_cpu || CPU_NEXT(first_cpu) || capture_active) {
+        return false;
+    }
+    capture_locked = !bql_locked();
+    if (capture_locked) {
+        bql_lock();
+    }
+    capture_active = true;
+    return true;
+}
+
+static bool capture_read_ram(uint64_t address, void *buffer, size_t size)
+{
+    if (!capture_active || address > UINT64_MAX - size || (!buffer && size)) {
+        return false;
+    }
+    RCU_READ_LOCK_GUARD();
+    while (size) {
+        hwaddr offset, length = size;
+        MemoryRegion *mr = address_space_translate(&address_space_memory, address,
+                                &offset, &length, false, MEMTXATTRS_UNSPECIFIED);
+        /* Never invoke an MMIO handler, including a denied sparse span. */
+        if (!memory_region_is_ram(mr) || !length || offset > memory_region_size(mr) ||
+            length > memory_region_size(mr) - offset) {
+            return false;
+        }
+        memcpy(buffer, (uint8_t *)memory_region_get_ram_ptr(mr) + offset, length);
+        buffer = (uint8_t *)buffer + length;
+        address += length;
+        size -= length;
+    }
+    return true;
+}
+
+static bool capture_registers(PluginCaptureRegister callback, void *opaque)
+{
+    if (!capture_active || !callback) {
+        return false;
+    }
+    g_autoptr(GArray) descriptors = qemu_plugin_get_registers();
+    g_autoptr(GByteArray) bytes = g_byte_array_new();
+    if (!descriptors) {
+        return false;
+    }
+    for (unsigned i = 0; i < descriptors->len; ++i) {
+        qemu_plugin_reg_descriptor *reg = &g_array_index(descriptors, qemu_plugin_reg_descriptor, i);
+        g_byte_array_set_size(bytes, 0);
+        int count = qemu_plugin_read_register(reg->handle, bytes);
+        if (count <= 0 || count != bytes->len ||
+            !callback(opaque, reg->name, bytes->data, bytes->len)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void capture_end(void)
+{
+    if (capture_active) {
+        capture_active = false;
+        if (capture_locked) {
+            bql_unlock();
+        }
+    }
+}
+
+const struct qemu_plugin_capture_api *qemu_plugin_get_capture_api(void)
+{
+    static const struct qemu_plugin_capture_api api = {
+        1, capture_begin, capture_read_ram, capture_registers, capture_end,
+    };
+    return &api;
+}

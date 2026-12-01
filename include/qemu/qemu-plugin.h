@@ -608,6 +608,10 @@ struct qemu_plugin_span_api;
 QEMU_PLUGIN_API
 const struct qemu_plugin_span_api *qemu_plugin_get_span_api(void);
 
+struct qemu_plugin_capture_api;
+QEMU_PLUGIN_API
+const struct qemu_plugin_capture_api *qemu_plugin_get_capture_api(void);
+
 QEMU_PLUGIN_API
 unsigned long long  qemu_plugin_gpa2hva(unsigned long long  addr);
 
