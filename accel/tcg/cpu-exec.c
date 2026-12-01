@@ -223,20 +223,13 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
 }
 
 #ifndef CONFIG_USER_ONLY
-/* Both tables are private to the vCPU. Cross-CPU invalidation only touches
- * the active pointers. Reinitialize a retired leaf before publishing it. */
-static TranslationBlock **tb_fw_slot(CPUJumpCache *jc, vaddr pc)
+/* Publish the slot before recording that this leaf needs invalidation. */
+static void tb_fw_store(CPUJumpCache *jc, vaddr pc, TranslationBlock *tb)
 {
     size_t index = (pc - jc->fw_base) >> 1;
-    size_t leaf = index / TB_FW_PAGE_SLOTS;
-    FirmwareJumpPage *page = qatomic_read(&jc->fw_active[leaf]);
 
-    if (unlikely(!page)) {
-        page = &jc->fw_pages[leaf];
-        memset(page, 0, sizeof(*page));
-        qatomic_set(&jc->fw_active[leaf], page);
-    }
-    return &page->slot[index % TB_FW_PAGE_SLOTS];
+    qatomic_set(&jc->fw_slots[index], tb);
+    qatomic_store_release(&jc->fw_populated[index / TB_FW_PAGE_SLOTS], true);
 }
 #endif
 
@@ -254,7 +247,8 @@ static TranslationBlock **tb_fw_slot(CPUJumpCache *jc, vaddr pc)
  *
  * Returns: an existing translation block or NULL.
  */
-static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+static inline QEMU_ALWAYS_INLINE TranslationBlock *
+tb_lookup(CPUState *cpu, TCGTBCPUState s)
 {
     TranslationBlock *tb;
     CPUJumpCache *jc;
@@ -266,15 +260,17 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
     jc = cpu->tb_jmp_cache;
 #ifndef CONFIG_USER_ONLY
     if (tb_fw_contains(jc, s.pc)) {
-        TranslationBlock **slot = tb_fw_slot(jc, s.pc);
+        size_t index = (s.pc - jc->fw_base) >> 1;
 
-        tb = *slot;
+        tb = qatomic_read(&jc->fw_slots[index]);
         if (likely(tb && tb->cs_base == s.cs_base && tb->flags == s.flags &&
                    tb_cflags(tb) == s.cflags)) {
             goto hit;
         }
         tb = tb_htable_lookup(cpu, s);
-        *slot = tb;
+        if (tb) {
+            tb_fw_store(jc, s.pc, tb);
+        }
         return tb;
     }
 #endif
@@ -1156,7 +1152,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 jc = cpu->tb_jmp_cache;
 #ifndef CONFIG_USER_ONLY
                 if (tb_fw_contains(jc, s.pc)) {
-                    *tb_fw_slot(jc, s.pc) = tb;
+                    tb_fw_store(jc, s.pc, tb);
                 } else
 #endif
                 {
@@ -1302,19 +1298,21 @@ void tcg_set_thumb_jmp_range(CPUState *cs, uint64_t first, uint64_t last)
     uint64_t base = first & ~UINT64_C(1);
     size_t span, npages;
 
-    /* At most 16 MiB of guest addresses (64 MiB of slots on a 64-bit
-     * host). Oversized, sparse or unavailable images keep the usual cache. */
+    /*
+     * Limit the guest span to 16 MiB (64 MiB of slots on a 64-bit host).
+     * Larger spans use the ordinary cache.
+     */
     if (!jc || jc->fw_span || last < first || last - base >= 16 * MiB ||
         g_strcmp0(g_getenv("QEMU_TB_FIRMWARE_INDEX"), "off") == 0) {
         return;
     }
     span = last - base + 1;
     npages = DIV_ROUND_UP(span, 2 * TB_FW_PAGE_SLOTS);
-    jc->fw_pages = g_try_new0(FirmwareJumpPage, npages);
-    jc->fw_active = g_try_new0(FirmwareJumpPage *, npages);
-    if (!jc->fw_pages || !jc->fw_active) {
-        g_clear_pointer(&jc->fw_active, g_free);
-        g_clear_pointer(&jc->fw_pages, g_free);
+    jc->fw_slots = g_try_new0(TranslationBlock *, npages * TB_FW_PAGE_SLOTS);
+    jc->fw_populated = g_try_new0(bool, npages);
+    if (!jc->fw_slots || !jc->fw_populated) {
+        g_clear_pointer(&jc->fw_populated, g_free);
+        g_clear_pointer(&jc->fw_slots, g_free);
         return;
     }
     jc->fw_base = base;
@@ -1326,8 +1324,8 @@ void tcg_set_thumb_jmp_range(CPUState *cs, uint64_t first, uint64_t last)
 static void tcg_free_jmp_cache(CPUJumpCache *jc)
 {
 #ifndef CONFIG_USER_ONLY
-    g_free(jc->fw_active);
-    g_free(jc->fw_pages);
+    g_free(jc->fw_populated);
+    g_free(jc->fw_slots);
 #endif
     g_free(jc);
 }
