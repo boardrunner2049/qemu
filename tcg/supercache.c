@@ -159,21 +159,27 @@ static uint32_t record_checksum(const SupercacheRecord *record)
     return h ^ (h >> 32);
 }
 
-/*
- * Include every executable mapping and its backing file timestamp.  This
- * covers QEMU, shared libraries, and loaded plugins, whose addresses may be
- * embedded directly in generated code.
- */
+static bool fw_bl_valid_reset(uint64_t size, uint16_t off)
+{
+    return off != TB_JMP_OFFSET_INVALID && off + FW_BL_NOP_LEN <= size;
+}
+
 static bool fw_bl_marked(const void *code, uint64_t size, const uint16_t reset[2])
 {
     for (int i = 0; i < 2; i++) {
-        if (reset[i] != TB_JMP_OFFSET_INVALID && reset[i] + FW_BL_NOP_LEN <= size &&
+        if (fw_bl_valid_reset(size, reset[i]) &&
             !memcmp((const uint8_t *)code + reset[i], FW_BL_RESET_NOP, FW_BL_NOP_LEN)) {
             return true;
         }
     }
     return false;
 }
+
+/*
+ * Include every executable mapping and its backing file timestamp.  This
+ * covers QEMU, shared libraries, and loaded plugins, whose addresses may be
+ * embedded directly in generated code.
+ */
 
 static uint64_t runtime_signature(void)
 {
@@ -1206,6 +1212,31 @@ static G_NORETURN G_GNUC_PRINTF(1, 2) void sc7_die(const char *fmt, ...)
     exit(EXIT_FAILURE);
 }
 
+/* During directory loading the code arena is still a PROT_NONE reservation.
+ * Read only the reset bytes inside the validated public record. */
+static bool sc7_public_has_direct_bl(const SupercacheRecord *record)
+{
+    uint8_t marker[FW_BL_NOP_LEN];
+
+    if (record->tc_offset > supercache.size ||
+        record->tc_size > supercache.size - record->tc_offset) {
+        sc7_die("public TB code outside the cache");
+    }
+    for (unsigned n = 0; n < 2; n++) {
+        uint16_t off = record->jmp_reset_offset[n];
+        if (fw_bl_valid_reset(record->tc_size, off)) {
+            if (!pread_full(supercache.fd, marker, sizeof(marker),
+                            SUPERCACHE_CODE_OFFSET + record->tc_offset + off)) {
+                sc7_die("cannot read public TB reset bytes");
+            }
+            if (!memcmp(marker, FW_BL_RESET_NOP, sizeof(marker))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /*
  * Load the v7 directory whose header is at file offset @dir_offset.  The
  * caller has validated the top-level feature bits.  @composed: an sc6
@@ -1377,12 +1408,9 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
             sc7_die("member %u has invalid descriptor/code/search bounds", i);
         }
         sc7.source_index[i] = src;
-        if (tcg_fw_bl_enabled()) {
-            const SupercacheRecord *public = &supercache.entries[src].record;
-            if (fw_bl_marked((uint8_t *)supercache.buffer + public->tc_offset,
-                             public->tc_size, public->jmp_reset_offset)) {
-                sc7.direct_bl_member[m->region_index] = true;
-            }
+        if (tcg_fw_bl_enabled() && !sc7.direct_bl_member[m->region_index] &&
+            sc7_public_has_direct_bl(&supercache.entries[src].record)) {
+            sc7.direct_bl_member[m->region_index] = true;
         }
         if (!sc7_region_aliases(trusted, r) || i == r->first_member) {
             occupied[next_occupied++] =
