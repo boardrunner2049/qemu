@@ -15,6 +15,9 @@ struct qemu_plugin_span_api {
     unsigned translation_page;
     unsigned host_page;
     PluginArena *(*reserve)(uint64_t, uint64_t, PluginSpanFault, void *);
+    /* v2: map fresh pages once. Map/revoke synchronously invalidate the
+     * current CPU's cached permissions. The host reservation (including
+     * retired backing) lives until process exit. No retained DMA pointers. */
     PluginSpan *(*map)(PluginArena *, uint64_t, uint64_t);
     void (*revoke)(PluginArena *, PluginSpan *);
     /* End the TB and drain pending CPU work before the next guest instruction.

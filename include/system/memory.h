@@ -330,6 +330,11 @@ struct MemoryRegionOps {
          */
         bool unaligned;
     } impl;
+    /* Optional page-granular RAM window. Called during address translation
+     * under RCU. Clamp plen to the current contiguous extent. Return a
+     * private RAM address space indexed by the original region offset, or
+     * NULL to dispatch through this region's normal I/O operations. */
+    AddressSpace *(*resolve_ram)(void *opaque, hwaddr offset, hwaddr *plen);
 };
 
 typedef struct MemoryRegionClass {

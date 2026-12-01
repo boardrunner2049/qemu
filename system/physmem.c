@@ -379,6 +379,17 @@ address_space_translate_internal(AddressSpaceDispatch *d, hwaddr addr, hwaddr *x
     *xlat = addr + section->offset_within_region;
 
     mr = section->mr;
+    if (unlikely(mr->ops && mr->ops->resolve_ram) && !section->readonly) {
+        AddressSpace *backing = mr->ops->resolve_ram(mr->opaque, *xlat, plen);
+        if (backing) {
+            /* The window's backing is a RAM root starting at offset zero. */
+            section = address_space_lookup_region(address_space_to_dispatch(backing),
+                                                  *xlat, false);
+            mr = section->mr;
+            assert(memory_region_is_ram(mr));
+            addr = *xlat;
+        }
+    }
 
     /* MMIO registers can be expected to perform full-width accesses based only
      * on their address, without considering adjacent registers that could
