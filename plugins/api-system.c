@@ -152,11 +152,13 @@ struct PluginArena {
 };
 
 struct PluginSpan {
+    PluginArena *arena;
     uint64_t offset;
     uint64_t size;
+    bool active;
 };
 
-enum SpanPageState { SPAN_FRESH, SPAN_LIVE, SPAN_RETIRED };
+enum SpanPageState { SPAN_FRESH, SPAN_PREPARED, SPAN_LIVE, SPAN_RETIRED };
 
 static AddressSpace *span_resolve(void *opaque, hwaddr offset, hwaddr *plen)
 {
@@ -247,7 +249,8 @@ static PluginArena *span_reserve(uint64_t base, uint64_t size,
     return arena;
 }
 
-static PluginSpan *span_map(PluginArena *arena, uint64_t offset, uint64_t size)
+static PluginSpan *span_prepare(PluginArena *arena, uint64_t offset,
+                                uint64_t size, bool populate)
 {
     unsigned page = qemu_target_page_size();
     PluginSpan *span;
@@ -265,11 +268,38 @@ static PluginSpan *span_map(PluginArena *arena, uint64_t offset, uint64_t size)
     if (!span) {
         return NULL;
     }
-    *span = (PluginSpan) { offset, size };
-    for (uint64_t pos = offset; pos < offset + size; pos += page) {
-        qatomic_set(&arena->state[pos / page], SPAN_LIVE);
+    *span = (PluginSpan) { .arena = arena, .offset = offset, .size = size };
+    if (populate) {
+        /* Write only this span. Guest permissions remain inaccessible. */
+        memset((uint8_t *)memory_region_get_ram_ptr(&arena->ram) + offset,
+               0, size);
     }
+    for (uint64_t pos = offset; pos < offset + size; pos += page) {
+        qatomic_set(&arena->state[pos / page], SPAN_PREPARED);
+    }
+    return span;
+}
+
+static bool span_activate(PluginArena *arena, PluginSpan *span)
+{
+    if (!arena || !span || span->arena != arena || span->active) {
+        return false;
+    }
+    for (uint64_t pos = span->offset; pos < span->offset + span->size;
+         pos += arena->page) {
+        qatomic_set(&arena->state[pos / arena->page], SPAN_LIVE);
+    }
+    span->active = true;
     tlb_flush(current_cpu);
+    return true;
+}
+
+static PluginSpan *span_map(PluginArena *arena, uint64_t offset, uint64_t size)
+{
+    PluginSpan *span = span_prepare(arena, offset, size, false);
+    if (span) {
+        span_activate(arena, span);
+    }
     return span;
 }
 
@@ -298,8 +328,9 @@ const struct qemu_plugin_span_api *qemu_plugin_get_span_api(void)
         return NULL;
     }
     api = (struct qemu_plugin_span_api) {
-        2, qemu_target_page_size(), qemu_real_host_page_size(),
-        span_reserve, span_map, span_revoke, span_resume
+        3, qemu_target_page_size(), qemu_real_host_page_size(),
+        span_reserve, span_map, span_revoke, span_resume,
+        span_prepare, span_activate
     };
     return &api;
 }
