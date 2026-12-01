@@ -55,3 +55,8 @@ void qemu_plugin_update_ns(const void *handle, int64_t new_time)
 {
     qemu_log_mask(LOG_UNIMP, "user-mode can't control time");
 }
+
+const struct qemu_plugin_span_api *qemu_plugin_get_span_api(void)
+{
+    return NULL;
+}

@@ -603,6 +603,11 @@ QEMU_PLUGIN_API
 struct qemu_plugin_insn *
 qemu_plugin_tb_get_insn(const struct qemu_plugin_tb *tb, size_t idx);
 
+/* Single-vCPU system TCG arena operations, meaningful from a vCPU callback. */
+struct qemu_plugin_span_api;
+QEMU_PLUGIN_API
+const struct qemu_plugin_span_api *qemu_plugin_get_span_api(void);
+
 QEMU_PLUGIN_API
 unsigned long long  qemu_plugin_gpa2hva(unsigned long long  addr);
 

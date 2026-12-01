@@ -129,3 +129,151 @@ void qemu_plugin_update_ns(const void *handle, int64_t new_time)
                          RUN_ON_CPU_HOST_ULONG(new_time));
     }
 }
+
+/* Process-lifetime reservation. Live RAM owners are reference counted by
+ * FlatViews, so retiring a region cannot free it under an RCU reader. */
+#include "qemu/plugin-spans.h"
+#include "exec/target_page.h"
+#include "exec/cpu-common.h"
+#include "system/address-spaces.h"
+#include "hw/misc/unimp.h"
+
+struct PluginArena {
+    MemoryRegion background;
+    uint64_t base;
+    uint64_t size;
+    PluginSpanFault fault;
+    void *opaque;
+};
+
+struct PluginSpan {
+    MemoryRegion ram;
+    Object *owner;
+};
+
+static bool span_access(void *opaque, hwaddr offset, unsigned size,
+                        bool write, MemTxAttrs attrs)
+{
+    PluginArena *arena = opaque;
+    CPUState *cpu = current_cpu;
+    uint64_t pc = UINT64_MAX;
+
+    if (cpu && cpu->mem_io_pc && cpu_restore_state(cpu, cpu->mem_io_pc)) {
+        pc = cpu->cc->get_pc(cpu);
+    }
+    arena->fault(arena->opaque, arena->base + offset, size, write, pc);
+    /* Returning would let the machine treat the access as a guest exception. */
+    abort();
+}
+
+static const MemoryRegionOps span_denied = {
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid = { .accepts = span_access, .unaligned = true },
+};
+
+static bool span_collision(Int128 start, Int128 length, const MemoryRegion *mr,
+                           hwaddr offset, void *opaque)
+{
+    PluginArena *arena = opaque;
+    if (int128_le(int128_add(start, length), int128_make64(arena->base)) ||
+        int128_ge(start, int128_make64(arena->base + arena->size))) {
+        return false;
+    }
+    if (object_dynamic_cast(mr->owner, TYPE_UNIMPLEMENTED_DEVICE)) {
+        return false;
+    }
+    arena->size = 0;
+    return true;
+}
+
+static PluginArena *span_reserve(uint64_t base, uint64_t size,
+                                 PluginSpanFault fault, void *opaque)
+{
+    BQL_LOCK_GUARD();
+    unsigned page = qemu_target_page_size();
+    PluginArena *arena;
+
+    if (!current_cpu || CPU_NEXT(first_cpu) || !fault || !size ||
+        base > UINT64_MAX - size || ((base | size) & (page - 1))) {
+        return NULL;
+    }
+    arena = g_new0(PluginArena, 1);
+    arena->base = base;
+    arena->size = size;
+    arena->fault = fault;
+    arena->opaque = opaque;
+    flatview_for_each_range(address_space_to_flatview(&address_space_memory),
+                            span_collision, arena);
+    if (!arena->size) {
+        g_free(arena);
+        return NULL;
+    }
+    memory_region_init_io(&arena->background, NULL, &span_denied, arena,
+                          "plugin-reservation", size);
+    memory_region_add_subregion_overlap(get_system_memory(), base,
+                                        &arena->background, 1);
+    return arena;
+}
+
+static PluginSpan *span_map(PluginArena *arena, uint64_t offset, uint64_t size)
+{
+    BQL_LOCK_GUARD();
+    unsigned page = qemu_target_page_size();
+    PluginSpan *span;
+    Object *owner;
+
+    if (!arena || !size || size > arena->size || offset > arena->size - size ||
+        ((offset | size) & (page - 1))) {
+        return NULL;
+    }
+    MemoryRegionSection section = memory_region_find(&arena->background,
+                                                      offset, size);
+    bool available = section.mr == &arena->background &&
+                     int128_eq(section.size, int128_make64(size));
+    memory_region_unref(section.mr);
+    if (!available) {
+        return NULL;
+    }
+    span = g_new0(PluginSpan, 1);
+    owner = object_new(TYPE_CONTAINER);
+    span->owner = owner;
+    if (!memory_region_init_ram_nomigrate(&span->ram, owner, "plugin-payload",
+                                          size, NULL)) {
+        object_unref(owner);
+        g_free(span);
+        return NULL;
+    }
+    /* First field is ram, so finalization frees the entire span. */
+    OBJECT(&span->ram)->free = g_free;
+    memory_region_add_subregion(&arena->background, offset, &span->ram);
+    return span;
+}
+
+static void span_revoke(PluginArena *arena, PluginSpan *span)
+{
+    BQL_LOCK_GUARD();
+    Object *owner = span->owner;
+    memory_region_del_subregion(&arena->background, &span->ram);
+    object_unref(owner);
+}
+
+static void span_resume(uint64_t pc)
+{
+    CPUState *cpu = current_cpu;
+    cpu_set_pc(cpu, pc);
+    cpu->exception_index = EXCP_INTERRUPT;
+    cpu_loop_exit(cpu);
+}
+
+const struct qemu_plugin_span_api *qemu_plugin_get_span_api(void)
+{
+    static __thread struct qemu_plugin_span_api api;
+    if (!current_cpu || CPU_NEXT(first_cpu)) {
+        return NULL;
+    }
+    api = (struct qemu_plugin_span_api) {
+        1, qemu_target_page_size(), qemu_real_host_page_size(),
+        span_reserve, span_map, span_revoke, span_resume
+    };
+    return &api;
+}
