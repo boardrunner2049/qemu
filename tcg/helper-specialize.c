@@ -2,6 +2,7 @@
 /* Select a linked native helper variant during TCG register allocation. */
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "exec/translation-block.h"
 #include "tcg/tcg.h"
 #include "tcg/helper-info.h"
 #include "tcg/helper-specialize.h"
@@ -9,6 +10,9 @@
 
 static const TCGHelperSpecialization *catalog;
 static size_t count;
+static bool site_policy;
+static const TCGHelperSpecializationSite *selected_sites;
+static size_t site_count;
 static gsize configured;
 static bool enabled;
 static const char *stats_path;
@@ -22,6 +26,34 @@ void tcg_register_helper_specializations(const TCGHelperSpecialization *entries,
     g_assert(!catalog && !configured && entries && n);
     catalog = entries;
     count = n;
+}
+
+void tcg_register_helper_specialization_sites(
+    const TCGHelperSpecializationSite *sites, size_t n)
+{
+    g_assert(catalog && !configured && !site_policy && (sites || !n));
+    site_policy = true;
+    selected_sites = sites;
+    site_count = n;
+}
+
+static int compare_site(const void *left, const void *right)
+{
+    const TCGHelperSpecializationSite *a = left, *b = right;
+
+    if (a->pc != b->pc) {
+        return a->pc < b->pc ? -1 : 1;
+    }
+    if (a->cs_base != b->cs_base) {
+        return a->cs_base < b->cs_base ? -1 : 1;
+    }
+    if (a->flags != b->flags) {
+        return a->flags < b->flags ? -1 : 1;
+    }
+    if (a->cflags != b->cflags) {
+        return a->cflags < b->cflags ? -1 : 1;
+    }
+    return (a->ordinal > b->ordinal) - (a->ordinal < b->ordinal);
 }
 
 static void write_stats(void)
@@ -60,7 +92,7 @@ bool tcg_helper_specialization_enabled(void)
             error_report("this QEMU contains no TCG helper specialization catalog");
             exit(EXIT_FAILURE);
         }
-        if (enabled) {
+        if (enabled && !site_policy) {
             by_original = g_hash_table_new(g_direct_hash, g_direct_equal);
             /* The generator puts the most specific sets of constants first. */
             for (size_t i = 0; i < count; i++) {
@@ -82,16 +114,35 @@ bool tcg_helper_specialization_enabled(void)
     return enabled;
 }
 
-const TCGHelperSpecialization *tcg_pick_helper_specialization(TCGOp *op)
+const TCGHelperSpecialization *tcg_pick_helper_specialization(
+    TCGOp *op, const TranslationBlock *tb, uint32_t ordinal)
 {
     const TCGHelperInfo *info = tcg_call_info(op);
     const void *target = tcg_call_func(op);
     if (!tcg_helper_specialization_enabled() || target != info->func) {
         return NULL;
     }
-    GPtrArray *variants = g_hash_table_lookup(by_original, target);
-    if (!variants) {
-        return NULL;
+    const TCGHelperSpecializationSite *site = NULL;
+    GPtrArray *variants = NULL;
+    if (site_policy) {
+        uint32_t cflags = tb_cflags(tb);
+        if (!site_count || (cflags & CF_PCREL)) {
+            /* A PC-relative TB may execute at several guest addresses. */
+            return NULL;
+        }
+        TCGHelperSpecializationSite key = {
+            .pc = tb->pc, .cs_base = tb->cs_base, .flags = tb->flags,
+            .cflags = cflags, .ordinal = ordinal,
+        };
+        site = bsearch(&key, selected_sites, site_count, sizeof(key), compare_site);
+        if (!site || site->variant->original != target) {
+            return NULL;
+        }
+    } else {
+        variants = g_hash_table_lookup(by_original, target);
+        if (!variants) {
+            return NULL;
+        }
     }
     uint8_t widths[TCG_HELPER_SPECIALIZATION_NARGS] = { 0 };
     uint64_t values[TCG_HELPER_SPECIALIZATION_NARGS] = { 0 };
@@ -115,8 +166,10 @@ const TCGHelperSpecialization *tcg_pick_helper_specialization(TCGOp *op)
             values[idx] = t->val;
         }
     }
-    for (size_t i = 0; i < variants->len; i++) {
-        const TCGHelperSpecialization *v = g_ptr_array_index(variants, i);
+    size_t candidates = site ? 1 : variants->len;
+    for (size_t i = 0; i < candidates; i++) {
+        const TCGHelperSpecialization *v = site ? site->variant :
+                                                 g_ptr_array_index(variants, i);
         size_t a;
         for (a = 0; a < TCG_HELPER_SPECIALIZATION_NARGS; a++) {
             if (v->widths[a] &&

@@ -16,10 +16,24 @@ typedef struct TCGHelperSpecialization {
     uint64_t values[TCG_HELPER_SPECIALIZATION_NARGS];
 } TCGHelperSpecialization;
 
+/* A site policy is optional. Rows are sorted by the five integer fields. */
+typedef struct TCGHelperSpecializationSite {
+    uint64_t pc;
+    uint64_t cs_base;
+    uint32_t flags;
+    uint32_t cflags;
+    uint32_t ordinal;
+    const TCGHelperSpecialization *variant;
+} TCGHelperSpecializationSite;
+
 void tcg_register_helper_specializations(const TCGHelperSpecialization *entries,
                                          size_t count);
+void tcg_register_helper_specialization_sites(
+    const TCGHelperSpecializationSite *sites, size_t count);
 bool tcg_helper_specialization_enabled(void);
 struct TCGOp;
-const TCGHelperSpecialization *tcg_pick_helper_specialization(struct TCGOp *op);
+struct TranslationBlock;
+const TCGHelperSpecialization *tcg_pick_helper_specialization(
+    struct TCGOp *op, const struct TranslationBlock *tb, uint32_t ordinal);
 
 #endif

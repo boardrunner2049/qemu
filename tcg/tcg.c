@@ -6141,13 +6141,14 @@ static void load_arg_ref(TCGContext *s, unsigned arg_slot, TCGReg ref_base,
     }
 }
 
-static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
+static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op, uint32_t ordinal)
 {
     const int nb_oargs = TCGOP_CALLO(op);
     const int nb_iargs = TCGOP_CALLI(op);
     const TCGLifeData arg_life = op->life;
     const TCGHelperInfo *info = tcg_call_info(op);
-    const TCGHelperSpecialization *variant = tcg_pick_helper_specialization(op);
+    const TCGHelperSpecialization *variant =
+        tcg_pick_helper_specialization(op, s->gen_tb, ordinal);
     const void *call_target = variant ? variant->target : tcg_call_func(op);
     TCGRegSet allocated_regs = s->reserved_regs;
     int i;
@@ -6881,6 +6882,7 @@ static void tcg_out_st_helper_args(TCGContext *s, const TCGLabelQemuLdst *ldst,
 int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 {
     int i, num_insns;
+    uint32_t call_ordinal = 0;
     TCGOp *op;
 
     if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_OP)
@@ -7033,7 +7035,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             break;
         case INDEX_op_call:
             assert_carry_dead(s);
-            tcg_reg_alloc_call(s, op);
+            tcg_reg_alloc_call(s, op, call_ordinal++);
             break;
         case INDEX_op_exit_tb:
             tcg_out_exit_tb(s, op->args[0]);

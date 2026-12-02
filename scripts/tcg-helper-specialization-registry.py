@@ -6,8 +6,35 @@ import json
 import re
 from pathlib import Path
 
+
+def selected_site_keys(sites, symbol_indices):
+    """Validate full TB keys and produce the binary search order used by TCG."""
+    if not isinstance(sites, list):
+        raise ValueError("selected_sites must be a list")
+    widths = {"pc": 64, "cs_base": 64, "flags": 32, "cflags": 32, "ordinal": 32}
+    entries = {}
+    for site in sites:
+        if not isinstance(site, dict) or set(site) != {*widths, "symbol"}:
+            raise ValueError("invalid fields in selected helper site")
+        for field, bits in widths.items():
+            value = site[field]
+            if type(value) is not int or not 0 <= value < 1 << bits:
+                raise ValueError(f"selected site {field} must be an unsigned {bits}-bit integer")
+        if site["cflags"] & 0x00020000:  # CF_PCREL in exec/translation-block.h
+            raise ValueError("selected helper site has a PC-relative TB")
+        symbol = site["symbol"]
+        if not isinstance(symbol, str) or symbol not in symbol_indices:
+            raise ValueError(f"selected helper site references unknown variant {symbol!r}")
+        key = tuple(site[field] for field in widths)
+        if key in entries:
+            raise ValueError(f"duplicate selected helper site {key}")
+        entries[key] = symbol_indices[symbol]
+    return sorted(entries.items())
+
+
 def generate(manifest):
-    rows=json.loads(manifest.read_bytes())['variants']
+    document=json.loads(manifest.read_bytes())
+    rows=document['variants']
     accepted=[]
     seen=set()
     for row in rows:
@@ -38,13 +65,32 @@ def generate(manifest):
     out=['/* Generated from the checked LLVM variant catalog. */','#include "tcg/helper-specialize.h"']
     out += [f'extern const char addr_{n}[] __asm__("{n}");' for n in names]
     out+=['const TCGHelperSpecialization tcg_helper_specialization_catalog[] = {']
-    for name,symbol,bound in sorted(accepted,key=lambda e:(e[0],-len(e[2]),e[1])):
+    ordered = sorted(accepted,key=lambda e:(e[0],-len(e[2]),e[1]))
+    for name,symbol,bound in ordered:
         widths=', '.join(f'[{i}] = {w}' for i,w,_ in bound)
         vals=', '.join(f'[{i}] = UINT64_C(0x{v})' for i,_,v in bound)
         out+=['    {',f'        addr_{name}, addr_{symbol}, "{symbol}",',f'        {{ {widths} }}, {{ {vals} }},','    },']
-    out+=['};','static void __attribute__((constructor)) register_helper_catalog(void)','{',
+    out.append('};')
+    if 'selected_sites' in document:
+        indices = {symbol: i for i, (_, symbol, _) in enumerate(ordered)}
+        sites = selected_site_keys(document['selected_sites'], indices)
+        if sites:
+            out.append('static const TCGHelperSpecializationSite selected_sites[] = {')
+            for (pc, cs_base, flags, cflags, ordinal), i in sites:
+                out.append(f'    {{ UINT64_C({pc}), UINT64_C({cs_base}), UINT32_C({flags}), '
+                           f'UINT32_C({cflags}), UINT32_C({ordinal}), '
+                           f'&tcg_helper_specialization_catalog[{i}] }},')
+            out.append('};')
+    out+=['static void __attribute__((constructor)) register_helper_catalog(void)','{',
           '    tcg_register_helper_specializations(tcg_helper_specialization_catalog,',
-          '          sizeof(tcg_helper_specialization_catalog) / sizeof(tcg_helper_specialization_catalog[0]));','}']
+          '          sizeof(tcg_helper_specialization_catalog) / sizeof(tcg_helper_specialization_catalog[0]));']
+    if 'selected_sites' in document:
+        if sites:
+            out.append('    tcg_register_helper_specialization_sites(selected_sites, '
+                       'sizeof(selected_sites) / sizeof(selected_sites[0]));')
+        else:
+            out.append('    tcg_register_helper_specialization_sites(NULL, 0);')
+    out.append('}')
     return '\n'.join(out)+'\n'
 
 if __name__=='__main__':
