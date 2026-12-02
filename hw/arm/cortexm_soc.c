@@ -50,6 +50,7 @@ static void cortexm_soc_initfn(Object *obj)
 
 
     object_initialize_child(obj, "armv7m", &s->armv7m, TYPE_ARMV7M);
+    qdev_prop_set_uint32(DEVICE(&s->armv7m), "num-irq", 240);
 
     s->sysclk = qdev_init_clock_in(DEVICE(s), "sysclk", NULL, NULL, 0);
     s->refclk = qdev_init_clock_in(DEVICE(s), "refclk", NULL, NULL, 0);
@@ -136,8 +137,6 @@ static void cortexm_soc_realize(DeviceState *dev_soc, Error **errp)
 
     armv7m = DEVICE(&s->armv7m);
 
-	//M4 NVIC Supports upto 240
-    qdev_prop_set_uint32(armv7m, "num-irq", 240);
     qdev_prop_set_uint8(armv7m, "num-prio-bits", 4);
   	qdev_prop_set_string(armv7m, "cpu-type", ms->cpu_type);
     qdev_prop_set_bit(armv7m, "enable-bitband", true);
