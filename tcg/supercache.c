@@ -7,6 +7,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "tcg/helper-specialize.h"
 #include "exec/fw-direct-bl.h"
 #include "qemu/error-report.h"
 #include "tcg/supercache.h"
@@ -189,6 +190,10 @@ static uint64_t runtime_signature(void)
     struct stat st;
     uint64_t hash = SUPERCACHE_FNV_OFFSET;
 
+    if (tcg_helper_specialization_enabled()) {
+        const char tag[] = "tcg-helper-specialization-1";
+        hash = hash_bytes(hash, tag, sizeof(tag));
+    }
     if (tcg_fw_bl_enabled()) {
         const char tag[] = "public-direct-bl-1";
         hash = hash_bytes(hash, tag, sizeof(tag));

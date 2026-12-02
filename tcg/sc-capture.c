@@ -20,6 +20,7 @@
  *  - the .sc file is never touched.
  */
 #include "qemu/osdep.h"
+#include "tcg/helper-specialize.h"
 #include "qemu/error-report.h"
 #include "tcg/sc-capture.h"
 
@@ -675,7 +676,7 @@ void scc_run_info(const TCGContext *s, const void *tb_ret_addr,
         ri.exe_mtim_ns = (uint64_t)sb.st_mtim.tv_sec * 1000000000ull +
                          sb.st_mtim.tv_nsec;
     }
-    ri.flags = icount_enabled() ? 1 : 0;   /* bit1 flat: always 0 */
+    ri.flags = (icount_enabled() ? 1 : 0) | (tcg_helper_specialization_enabled() ? 4 : 0);
     ri.prologue_len = a->prologue_end;
 
     scc_run.code_address = (uintptr_t)buf;
@@ -770,7 +771,7 @@ static uint32_t site_insn_idx(void)
     return st.ldst_bracket ? st.ldst_cur_insn : insn_idx32(st.cur_insn);
 }
 
-static uint32_t intern_helper(const TCGHelperInfo *info, const void *func)
+static uint32_t intern_helper(const TCGHelperInfo *info, const void *func, const char *target_name)
 {
     uintptr_t k = (uintptr_t)info ^ ((uintptr_t)func >> 3);
     uint32_t h = (uint32_t)((k >> 4) ^ (k >> 17)) & (SCC_HELPER_HASH - 1);
@@ -798,7 +799,7 @@ static uint32_t intern_helper(const TCGHelperInfo *info, const void *func)
     helpers[id].func = func;
     helper_hash[h] = id + 1;
 
-    name = info ? info->name : NULL;
+    name = target_name ? target_name : (info ? info->name : NULL);
     rec.helper_id = id;
     rec.tcg_flags = info ? info->flags : 0;
     rec.typemask = info ? info->typemask : 0;
@@ -958,9 +959,9 @@ void scc_op(const TCGContext *s, const TCGOp *op, int num_insns)
     }
 }
 
-void scc_helper(const TCGHelperInfo *info, const void *func)
+void scc_helper(const TCGHelperInfo *info, const void *func, const char *target_name)
 {
-    uint32_t id = intern_helper(info, func);
+    uint32_t id = intern_helper(info, func, target_name);
 
     set_tag(&st.branch_tag, SCC_SITE_HELPER_CALL, id);
     if (st.last_call_opmark >= 0 &&
@@ -1368,7 +1369,7 @@ void scc_run_info(const TCGContext *s, const void *t, const SccRunInfoArgs *a)
 void scc_tb_begin(const TCGContext *s, const TranslationBlock *tb,
                   uint64_t pc) { }
 void scc_op(const TCGContext *s, const TCGOp *op, int n) { }
-void scc_helper(const TCGHelperInfo *info, const void *func) { }
+void scc_helper(const TCGHelperInfo *info, const void *func, const char *target_name) { }
 void scc_label_jump(const TCGContext *s, const void *i, const void *f,
                     unsigned w, int opc, const TCGLabel *l) { }
 void scc_branch(const TCGContext *s, const void *i, const void *f, int c,

@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "tcg/helper-specialize.h"
 #include "exec/fw-direct-bl.h"
 
 /* Define to jump the ELF file used to communicate with GDB.  */
@@ -6146,6 +6147,8 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
     const int nb_iargs = TCGOP_CALLI(op);
     const TCGLifeData arg_life = op->life;
     const TCGHelperInfo *info = tcg_call_info(op);
+    const TCGHelperSpecialization *variant = tcg_pick_helper_specialization(op);
+    const void *call_target = variant ? variant->target : tcg_call_func(op);
     TCGRegSet allocated_regs = s->reserved_regs;
     int i;
 
@@ -6217,9 +6220,9 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
     }
 
     if (unlikely(scc_in_tb)) {
-        scc_helper(info, tcg_call_func(op));
+        scc_helper(info, call_target, variant ? variant->symbol : NULL);
     }
-    tcg_out_call(s, tcg_call_func(op), info);
+    tcg_out_call(s, call_target, info);
 
     /* Assign output registers and emit moves if needed.  */
     switch (info->out_kind) {

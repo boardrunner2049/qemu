@@ -1,0 +1,137 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Select a linked native helper variant during TCG register allocation. */
+#include "qemu/osdep.h"
+#include "qemu/error-report.h"
+#include "tcg/tcg.h"
+#include "tcg/helper-info.h"
+#include "tcg/helper-specialize.h"
+#include "tcg-internal.h"
+
+static const TCGHelperSpecialization *catalog;
+static size_t count;
+static gsize configured;
+static bool enabled;
+static const char *stats_path;
+static GHashTable *by_original;
+static uint64_t *emissions;
+static GMutex stats_lock;
+
+void tcg_register_helper_specializations(const TCGHelperSpecialization *entries,
+                                         size_t n)
+{
+    g_assert(!catalog && !configured && entries && n);
+    catalog = entries;
+    count = n;
+}
+
+static void write_stats(void)
+{
+    g_autoptr(GString) json = g_string_new("");
+    uint64_t total = 0;
+
+    g_string_append_printf(json, "{\"schema\":\"qemu.tcg-helper-specialization/1\","
+                           "\"enabled\":%s,\"catalog_variants\":%zu,\"variants\":[",
+                           enabled ? "true" : "false", count);
+    g_mutex_lock(&stats_lock);
+    for (size_t i = 0; i < count; i++) {
+        uint64_t n = emissions[i];
+        g_string_append_printf(json, "%s{\"symbol\":\"%s\",\"emitted\":%" PRIu64 "}",
+                               i ? "," : "", catalog[i].symbol, n);
+        total += n;
+    }
+    g_mutex_unlock(&stats_lock);
+    g_string_append_printf(json, "],\"emitted_call_sites\":%" PRIu64 "}\n", total);
+    g_autoptr(GError) err = NULL;
+    if (!g_file_set_contents(stats_path, json->str, json->len, &err)) {
+        error_report("cannot write helper specialization stats: %s", err->message);
+    }
+}
+
+bool tcg_helper_specialization_enabled(void)
+{
+    if (g_once_init_enter(&configured)) {
+        const char *mode = getenv("QEMU_TCG_HELPER_SPECIALIZE");
+        if (mode && strcmp(mode, "on") && strcmp(mode, "off")) {
+            error_report("QEMU_TCG_HELPER_SPECIALIZE must be on or off");
+            exit(EXIT_FAILURE);
+        }
+        enabled = mode && !strcmp(mode, "on");
+        if (enabled && !count) {
+            error_report("this QEMU contains no TCG helper specialization catalog");
+            exit(EXIT_FAILURE);
+        }
+        if (enabled) {
+            by_original = g_hash_table_new(g_direct_hash, g_direct_equal);
+            /* The generator puts the most specific sets of constants first. */
+            for (size_t i = 0; i < count; i++) {
+                GPtrArray *variants = g_hash_table_lookup(by_original, catalog[i].original);
+                if (!variants) {
+                    variants = g_ptr_array_new();
+                    g_hash_table_insert(by_original, (void *)catalog[i].original, variants);
+                }
+                g_ptr_array_add(variants, (void *)&catalog[i]);
+            }
+        }
+        stats_path = getenv("QEMU_TCG_HELPER_SPECIALIZE_STATS");
+        if (stats_path) {
+            emissions = g_new0(uint64_t, count);
+            atexit(write_stats);
+        }
+        g_once_init_leave(&configured, 1);
+    }
+    return enabled;
+}
+
+const TCGHelperSpecialization *tcg_pick_helper_specialization(TCGOp *op)
+{
+    const TCGHelperInfo *info = tcg_call_info(op);
+    const void *target = tcg_call_func(op);
+    if (!tcg_helper_specialization_enabled() || target != info->func) {
+        return NULL;
+    }
+    GPtrArray *variants = g_hash_table_lookup(by_original, target);
+    if (!variants) {
+        return NULL;
+    }
+    uint8_t widths[TCG_HELPER_SPECIALIZATION_NARGS] = { 0 };
+    uint64_t values[TCG_HELPER_SPECIALIZATION_NARGS] = { 0 };
+    for (unsigned i = 0; i < TCGOP_CALLI(op); i++) {
+        const TCGCallArgumentLoc *loc = &info->in[i];
+        unsigned idx = loc->arg_idx;
+        TCGTemp *t = arg_temp(op->args[TCGOP_CALLO(op) + i]);
+        if (idx >= TCG_HELPER_SPECIALIZATION_NARGS || loc->tmp_subindex ||
+            (loc->kind != TCG_CALL_ARG_NORMAL && loc->kind != TCG_CALL_ARG_EXTEND_U &&
+             loc->kind != TCG_CALL_ARG_EXTEND_S) ||
+            (t->kind != TEMP_CONST && t->val_type != TEMP_VAL_CONST)) {
+            continue;
+        }
+        unsigned type = (info->typemask >> ((idx + 1) * 3)) & 7;
+        if ((type == 2 || type == 3) &&
+            (t->type == TCG_TYPE_I32 || t->type == TCG_TYPE_I64)) {
+            widths[idx] = 32;
+            values[idx] = (uint32_t)t->val;
+        } else if ((type == 4 || type == 5) && t->type == TCG_TYPE_I64) {
+            widths[idx] = 64;
+            values[idx] = t->val;
+        }
+    }
+    for (size_t i = 0; i < variants->len; i++) {
+        const TCGHelperSpecialization *v = g_ptr_array_index(variants, i);
+        size_t a;
+        for (a = 0; a < TCG_HELPER_SPECIALIZATION_NARGS; a++) {
+            if (v->widths[a] &&
+                (v->widths[a] != widths[a] || v->values[a] != values[a])) {
+                break;
+            }
+        }
+        if (a == TCG_HELPER_SPECIALIZATION_NARGS) {
+            if (emissions) {
+                g_mutex_lock(&stats_lock);
+                emissions[v - catalog]++;
+                g_mutex_unlock(&stats_lock);
+            }
+            return v;
+        }
+    }
+    return NULL;
+}

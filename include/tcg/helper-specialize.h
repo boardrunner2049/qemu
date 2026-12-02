@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef TCG_HELPER_SPECIALIZE_H
+#define TCG_HELPER_SPECIALIZE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Generated registry objects use this C interface without target-specific headers. */
+#define TCG_HELPER_SPECIALIZATION_NARGS 7
+typedef struct TCGHelperSpecialization {
+    const void *original;
+    const void *target;
+    const char *symbol;
+    uint8_t widths[TCG_HELPER_SPECIALIZATION_NARGS];
+    uint64_t values[TCG_HELPER_SPECIALIZATION_NARGS];
+} TCGHelperSpecialization;
+
+void tcg_register_helper_specializations(const TCGHelperSpecialization *entries,
+                                         size_t count);
+bool tcg_helper_specialization_enabled(void);
+struct TCGOp;
+const TCGHelperSpecialization *tcg_pick_helper_specialization(struct TCGOp *op);
+
+#endif
