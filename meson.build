@@ -4334,6 +4334,11 @@ foreach target : target_dirs
   endif
   if target.endswith('-softmmu')
     target_type='system'
+    # The offline scopt linker calls Cortex-M lookup wrappers by ELF identity.
+    if host_os == 'linux' and target_base_arch == 'arm' and 'CONFIG_TCG' in config_target
+      link_args += ['-Wl,-u,scopt_arm_lookup_catalog_v1']
+      link_args += cc.get_supported_link_arguments('-Wl,--export-dynamic-symbol=scopt_arm_lookup_catalog_v1')
+    endif
     t = target_system_arch[target_base_arch].apply(config_target, strict: false)
     arch_srcs += t.sources()
     arch_deps += t.dependencies()

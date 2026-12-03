@@ -672,6 +672,24 @@ G_STATIC_ASSERT(R_TBFLAG_AM32_THUMB_MASK == 0x800000);
 
 SCOPT_M4_CONTEXTS(00000010)
 SCOPT_M4_CONTEXTS(00000110)
+
+/* scopt is a separate, offline caller. Root this table in the final link so
+ * LTO and section GC retain the symbols and callable entries it authenticates.
+ * The version-1 ABI is a NULL-terminated sequence of (name, function) pairs.
+ */
+typedef struct ScoptArmLookupExport {
+    const char *name;
+    const void *(*func)(CPUARMState *);
+} ScoptArmLookupExport;
+
+#undef SCOPT_ARM_LOOKUP
+#define SCOPT_ARM_LOOKUP(name, flags, base) { #name, name },
+const ScoptArmLookupExport scopt_arm_lookup_catalog_v1[] = {
+    SCOPT_M4_CONTEXTS(00000010)
+    SCOPT_M4_CONTEXTS(00000110)
+    { NULL, NULL }
+};
+
 #undef SCOPT_M4_CONTEXTS
 #undef SCOPT_M4_CONTEXT
 #undef SCOPT_ARM_LOOKUP
