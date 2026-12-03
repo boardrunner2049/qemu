@@ -14,6 +14,11 @@
 #include "exec/hwaddr.h"
 #include "exec/memattrs.h"
 
+/* The FlatView used for soft-MMU fills on this vCPU. Call on the owning
+ * vCPU under RCU. A topology change can be published to the AddressSpace
+ * before the vCPU adopts its new dispatch and flushes old translations. */
+FlatView *tcg_cpu_dispatch_flatview(CPUState *cpu, int asidx);
+
 /**
  * iotlb_to_section:
  * @cpu: CPU performing the access

@@ -748,6 +748,14 @@ translate_fail:
     return &d->map.sections[PHYS_SECTION_UNASSIGNED];
 }
 
+FlatView *tcg_cpu_dispatch_flatview(CPUState *cpu, int asidx)
+{
+    AddressSpaceDispatch *d = cpu->cpu_ases[asidx].memory_dispatch;
+
+    /* Every dispatch has an unassigned section owned by its FlatView. */
+    return d ? d->map.sections[PHYS_SECTION_UNASSIGNED].fv : NULL;
+}
+
 MemoryRegionSection *iotlb_to_section(CPUState *cpu,
                                       hwaddr index, MemTxAttrs attrs)
 {

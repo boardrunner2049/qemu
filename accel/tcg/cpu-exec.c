@@ -44,6 +44,7 @@
 #include "exec/replay-core.h"
 #include "system/tcg.h"
 #ifndef CONFIG_USER_ONLY
+#include "accel/tcg/iommu.h"
 #include "system/address-spaces.h"
 #include "exec/tb-flush.h"
 #include "qemu/units.h"
@@ -140,10 +141,12 @@ static bool fw_bl_rom(CPUState *cpu)
         CPUJumpCache *jc = cpu->tb_jmp_cache;
         FirmwareBLMap map = { .base = jc->fw_base, .end = jc->fw_base + jc->fw_span - 1 };
         WITH_RCU_READ_LOCK_GUARD() {
-            FlatView *view = address_space_to_flatview(cpu_get_address_space(cpu, 0));
-            flatview_for_each_range(view, fw_bl_find_range, &map);
-            if (map.mr) {
-                flatview_for_each_range(view, fw_bl_check_alias, &map);
+            FlatView *view = tcg_cpu_dispatch_flatview(cpu, 0);
+            if (view) {
+                flatview_for_each_range(view, fw_bl_find_range, &map);
+                if (map.mr) {
+                    flatview_for_each_range(view, fw_bl_check_alias, &map);
+                }
             }
         }
         fw_bl.cpu = cpu;
