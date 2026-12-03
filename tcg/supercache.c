@@ -464,6 +464,9 @@ uint64_t tcg_supercache_loaded_max_end(void)
     return supercache.initialized ? supercache.loaded_max_end : 0;
 }
 
+/* The x86 emitter reads this only while generating native helper calls. */
+bool tcg_supercache_preserve_helper_pools;
+
 static void *map_cache(size_t size, uintptr_t address, Error **errp)
 {
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
@@ -3012,8 +3015,25 @@ int tcg_supercache_alloc_code_buffer(size_t size, void **buffer,
         supercache.header.tb_size = sizeof(TranslationBlock);
     }
 
-    supercache.buffer = map_cache(size,
-        reuse ? supercache.header.code_address : 0, errp);
+    /*
+     * A nearby arena can reduce next-TB lookup cost. Preserve the captured
+     * pool-call encoding used by offline chaining at this placement. Reuse
+     * always honors the exact address already recorded in the cache.
+     */
+    uintptr_t near_address = QEMU_ALIGN_DOWN((uintptr_t)map_cache + 256 * MiB,
+                                             2 * MiB);
+    if (!reuse && g_strcmp0(getenv("QEMU_SC_NEAR_HELPERS"), "1") == 0) {
+        Error *local_err = NULL;
+
+        supercache.buffer = map_cache(size, near_address, &local_err);
+        error_free(local_err);
+    }
+    if (!supercache.buffer) {
+        supercache.buffer = map_cache(size,
+            reuse ? supercache.header.code_address : 0, errp);
+    }
+    tcg_supercache_preserve_helper_pools =
+        supercache.buffer == (void *)near_address;
     if (!supercache.buffer) {
         return -1;
     }

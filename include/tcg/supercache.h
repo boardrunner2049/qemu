@@ -12,6 +12,9 @@ typedef struct TCGContext TCGContext;
 void tcg_supercache_configure(const char *path, bool flat, int splitwx,
                               unsigned max_threads);
 bool tcg_supercache_enabled(void);
+#if defined(CONFIG_LINUX) && defined(HOST_X86_64)
+extern bool tcg_supercache_preserve_helper_pools;
+#endif
 bool tcg_supercache_sealed(void);
 bool tcg_supercache_sealed_icount(void);
 uint32_t tcg_supercache_normalize_cflags(uint32_t cflags);

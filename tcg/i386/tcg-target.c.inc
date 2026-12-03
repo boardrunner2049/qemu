@@ -22,6 +22,10 @@
  * THE SOFTWARE.
  */
 
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LINUX) && defined(HOST_X86_64)
+#include "tcg/supercache.h"
+#endif
+
 /* Used for function call generation. */
 #define TCG_TARGET_STACK_ALIGN 16
 #if defined(_WIN64)
@@ -1969,7 +1973,16 @@ static void tcg_out_branch(TCGContext *s, int call, const tcg_insn_unit *dest)
     intptr_t disp = tcg_pcrel_diff(s, dest) - 5;
     const tcg_insn_unit *scc_i0 = s->code_ptr;   /* scc H7 */
 
-    if (disp == (int32_t)disp) {
+    bool use_relative = disp == (int32_t)disp;
+
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_LINUX) && defined(HOST_X86_64)
+    /* Each call from this emitter targets a host helper. scopt matches the
+     * pool relocation when it chains a guest call or specializes a helper. */
+    if (call && tcg_supercache_preserve_helper_pools) {
+        use_relative = false;
+    }
+#endif
+    if (use_relative) {
         tcg_out_opc(s, call ? OPC_CALL_Jz : OPC_JMP_long, 0, 0, 0);
         tcg_out32(s, disp);
         if (unlikely(scc_in_tb)) {
