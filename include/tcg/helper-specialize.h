@@ -30,6 +30,12 @@ void tcg_register_helper_specializations(const TCGHelperSpecialization *entries,
                                          size_t count);
 void tcg_register_helper_specialization_sites(
     const TCGHelperSpecializationSite *sites, size_t count);
+/* A linked catalog may specialize reads of the ARM CPU feature word. */
+void tcg_register_arm_helper_model_v1(const char *cpu_type, uint64_t features,
+                                      uint64_t features_offset);
+struct Error;
+bool tcg_check_arm_helper_model(const char *cpu_type, uint64_t features,
+                                uint64_t features_offset, struct Error **errp);
 bool tcg_helper_specialization_enabled(void);
 struct TCGOp;
 struct TranslationBlock;

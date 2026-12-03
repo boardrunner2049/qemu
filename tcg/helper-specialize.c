@@ -2,6 +2,7 @@
 /* Select a linked native helper variant during TCG register allocation. */
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "qapi/error.h"
 #include "exec/translation-block.h"
 #include "tcg/tcg.h"
 #include "tcg/helper-info.h"
@@ -19,6 +20,39 @@ static const char *stats_path;
 static GHashTable *by_original;
 static uint64_t *emissions;
 static GMutex stats_lock;
+static const char *arm_model_type;
+static uint64_t arm_model_features;
+static uint64_t arm_model_features_offset;
+
+void tcg_register_arm_helper_model_v1(const char *cpu_type, uint64_t features,
+                                      uint64_t features_offset)
+{
+    g_assert(!configured && !arm_model_type && cpu_type && *cpu_type);
+    arm_model_type = cpu_type;
+    arm_model_features = features;
+    arm_model_features_offset = features_offset;
+}
+
+bool tcg_check_arm_helper_model(const char *cpu_type, uint64_t features,
+                                uint64_t features_offset, Error **errp)
+{
+    ERRP_GUARD();
+
+    if (!arm_model_type || !tcg_helper_specialization_enabled()) {
+        return true;
+    }
+    if (!strcmp(cpu_type, arm_model_type) && features == arm_model_features &&
+        features_offset == arm_model_features_offset) {
+        return true;
+    }
+    error_setg(errp, "TCG helper catalog requires %s features=0x%" PRIx64
+               " offset=0x%" PRIx64 ", realized %s features=0x%" PRIx64
+               " offset=0x%" PRIx64, arm_model_type, arm_model_features,
+               arm_model_features_offset, cpu_type, features, features_offset);
+    error_append_hint(errp, "Use a matching catalog or set "
+                      "QEMU_TCG_HELPER_SPECIALIZE=off.\n");
+    return false;
+}
 
 void tcg_register_helper_specializations(const TCGHelperSpecialization *entries,
                                          size_t n)
