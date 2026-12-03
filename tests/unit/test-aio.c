@@ -884,6 +884,66 @@ static void test_icount_deadline_lists(void)
     aio_context_unref(empty);
 }
 
+#ifdef CONFIG_TCG_ICOUNT_AIO_SCAN
+static void count_timer_expiry(void *opaque)
+{
+    unsigned *count = opaque;
+    (*count)++;
+}
+
+static void test_icount_due_scan(void)
+{
+    QEMUTimer main_timer, aio_timer;
+    QEMUTimerList *custom;
+    AioContext *second;
+    unsigned main_calls = 0, aio_calls = 0, custom_calls = 0;
+
+    timer_init_full(&main_timer, NULL, QEMU_CLOCK_VIRTUAL, SCALE_NS, 0,
+                    count_timer_expiry, &main_calls);
+    aio_timer_init_with_attrs(ctx, &aio_timer, QEMU_CLOCK_VIRTUAL, SCALE_NS,
+                              QEMU_TIMER_ATTR_EXTERNAL, count_timer_expiry,
+                              &aio_calls);
+    qemu_clock_enable(QEMU_CLOCK_VIRTUAL, true);
+    g_assert_false(qemu_clock_notify_icount_if_due());
+
+    timer_mod_ns(&main_timer, 0);
+    g_assert_true(qemu_clock_notify_icount_if_due());
+    timer_mod_ns(&aio_timer, INT64_MAX);
+    aio_notify_accept(ctx);
+    g_assert_true(qemu_clock_notify_icount_if_due());
+    g_assert_true(qatomic_read(&ctx->notified));
+    g_assert_true(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    g_assert_cmpuint(main_calls, ==, 1);
+    g_assert_false(qemu_clock_notify_icount_if_due());
+
+    timer_mod_ns(&aio_timer, 0);
+    aio_notify_accept(ctx);
+    g_assert_true(qemu_clock_notify_icount_if_due());
+    g_assert_true(qatomic_read(&ctx->notified));
+    g_assert_true(timerlist_run_timers(ctx->tlg.tl[QEMU_CLOCK_VIRTUAL]));
+    g_assert_cmpuint(aio_calls, ==, 1);
+
+    timer_mod_ns(&main_timer, 0);
+    timer_mod_ns(&aio_timer, 0);
+    second = aio_context_new(&error_abort);
+    custom = timerlist_new(QEMU_CLOCK_VIRTUAL, count_deadlines, &custom_calls);
+    g_assert_true(qemu_clock_notify_icount_if_due());
+    g_assert_cmpuint(custom_calls, ==, 1);
+    timerlist_free(custom);
+    g_assert_true(qemu_clock_notify_icount_if_due());
+    aio_context_unref(second);
+    g_assert_true(qemu_clock_notify_icount_if_due());
+    g_assert_true(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    g_assert_true(timerlist_run_timers(ctx->tlg.tl[QEMU_CLOCK_VIRTUAL]));
+    g_assert_cmpuint(main_calls, ==, 2);
+    g_assert_cmpuint(aio_calls, ==, 2);
+    qemu_clock_enable(QEMU_CLOCK_VIRTUAL, false);
+    g_assert_false(qemu_clock_notify_icount_if_due());
+    timer_deinit(&main_timer);
+    timer_deinit(&aio_timer);
+}
+#endif
+
 typedef struct {
     GAsyncQueue *start;
     GAsyncQueue *fired;
@@ -965,6 +1025,10 @@ static void test_icount_deadline_race(gconstpointer anticipate)
 
 int main(int argc, char **argv)
 {
+#ifdef CONFIG_TCG_ICOUNT_AIO_SCAN
+    /* Mirror monitor_init_globals() in the system emulator. */
+    iohandler_get_aio_context();
+#endif
     qemu_init_main_loop(&error_fatal);
     ctx = qemu_get_aio_context();
 
@@ -973,6 +1037,9 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
 #ifdef CONFIG_TCG_ICOUNT_AIO_DEADLINES
     g_test_add_func("/aio/icount-deadline/lists", test_icount_deadline_lists);
+#ifdef CONFIG_TCG_ICOUNT_AIO_SCAN
+    g_test_add_func("/aio/icount-deadline/due-scan", test_icount_due_scan);
+#endif
     g_test_add_data_func("/aio/icount-deadline/insert", GINT_TO_POINTER(0),
                          test_icount_deadline_race);
     g_test_add_data_func("/aio/icount-deadline/anticipate", GINT_TO_POINTER(1),

@@ -56,6 +56,9 @@ meson_options_help() {
   printf "%s\n" '  --enable-tcg-icount-aio-deadlines'
   printf "%s\n" '                           skip empty AioContext virtual timer lists at TCG'
   printf "%s\n" '                           icount deadlines'
+  printf "%s\n" '  --enable-tcg-icount-aio-scan'
+  printf "%s\n" '                           specialize icount deadline discovery for one'
+  printf "%s\n" '                           AioContext timer list'
   printf "%s\n" '  --enable-tcg-interpreter TCG with bytecode interpreter (slow)'
   printf "%s\n" '  --enable-trace-backends=CHOICES'
   printf "%s\n" '                           Set available tracing backends [log] (choices:'
@@ -516,6 +519,8 @@ _meson_option_parse() {
     --disable-tcg-arm-tb-state) printf "%s" -Dtcg_arm_tb_state=false ;;
     --enable-tcg-icount-aio-deadlines) printf "%s" -Dtcg_icount_aio_deadlines=true ;;
     --disable-tcg-icount-aio-deadlines) printf "%s" -Dtcg_icount_aio_deadlines=false ;;
+    --enable-tcg-icount-aio-scan) printf "%s" -Dtcg_icount_aio_scan=true ;;
+    --disable-tcg-icount-aio-scan) printf "%s" -Dtcg_icount_aio_scan=false ;;
     --enable-tcg-interpreter) printf "%s" -Dtcg_interpreter=true ;;
     --disable-tcg-interpreter) printf "%s" -Dtcg_interpreter=false ;;
     --tls-priority=*) quote_sh "-Dtls_priority=$2" ;;

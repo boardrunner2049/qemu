@@ -208,6 +208,10 @@ void timerlist_set_icount_aio_owner(QEMUTimerList *timer_list);
 /* Notify virtual timer lists at an icount deadline while holding the BQL. */
 void qemu_clock_notify_icount_deadline(void);
 #endif
+#ifdef CONFIG_TCG_ICOUNT_AIO_SCAN
+/* Called by the icount vCPU between guest runs while it holds the BQL. */
+bool qemu_clock_notify_icount_if_due(void);
+#endif
 
 /**
  * qemu_clock_enable:

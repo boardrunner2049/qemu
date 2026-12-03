@@ -87,6 +87,8 @@ option('tcg_arm_tb_state', type: 'boolean', value: false,
        description: 'per-vCPU ARM TB state getter selection for linked scopt catalogs')
 option('tcg_icount_aio_deadlines', type: 'boolean', value: false,
        description: 'skip empty AioContext virtual timer lists at TCG icount deadlines')
+option('tcg_icount_aio_scan', type: 'boolean', value: false,
+       description: 'specialize icount deadline discovery for one AioContext timer list')
 option('tcg_helper_spec_object', type: 'string', value: '',
        description: 'external PIC x86-64 relocatable helper catalog for arm-softmmu')
 option('plugins', type: 'boolean', value: false,

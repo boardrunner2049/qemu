@@ -80,6 +80,11 @@ static void icount_notify_aio_contexts(void)
 void icount_handle_deadline(void)
 {
     assert(qemu_in_vcpu_thread());
+#ifdef CONFIG_TCG_ICOUNT_AIO_SCAN
+    if (qemu_clock_notify_icount_if_due()) {
+        qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+    }
+#else
     int64_t deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
                                                   QEMU_TIMER_ATTR_ALL);
 
@@ -91,6 +96,7 @@ void icount_handle_deadline(void)
     if (deadline == 0) {
         icount_notify_aio_contexts();
     }
+#endif
 }
 
 /* Distribute the budget evenly across all CPUs */
