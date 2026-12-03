@@ -25,6 +25,9 @@ void tcg_supercache_runtime_reset(void);
 void tcg_supercache_record(TranslationBlock *tb, const void *end);
 TranslationBlock *tcg_supercache_lookup(CPUState *cpu, TCGTBCPUState state,
                                         tb_page_addr_t phys_pc);
+const void *tcg_lookup_tb_ptr_proven_state(CPUState *cpu, vaddr pc,
+                                           uint32_t flags, uint64_t cs_base,
+                                           uintptr_t retaddr);
 TranslationBlock *tcg_supercache_host_lookup(uintptr_t tc_ptr);
 bool tcg_supercache_trusted_tb(const TranslationBlock *tb);
 /*

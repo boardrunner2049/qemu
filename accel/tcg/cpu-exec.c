@@ -608,29 +608,20 @@ static inline bool check_for_breakpoints(CPUState *cpu, vaddr pc,
         check_for_breakpoints_slow(cpu, pc, cflags);
 }
 
-/**
- * helper_lookup_tb_ptr: quick check for next tb
- * @env: current cpu state
- *
- * Look for an existing TB matching the current cpu state.
- * If found, return the code pointer.  If not found, return
- * the tcg epilogue so that we return into cpu_tb_exec.
- */
-const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+static inline QEMU_ALWAYS_INLINE const void *
+lookup_tb_ptr_with_state(CPUState *cpu, bool proven, vaddr pc,
+                         uint32_t flags, uint64_t cs_base, uintptr_t retaddr)
 {
-    CPUState *cpu = env_cpu(env);
     TranslationBlock *tb;
+    TCGTBCPUState s;
 
-    /*
-     * By definition we've just finished a TB, so I/O is OK.
-     * Avoid the possibility of calling cpu_io_recompile() if
-     * a page table walk triggered by tb_lookup() calling
-     * probe_access_internal() happens to touch an MMIO device.
-     * The next TB, if we chain to it, will clear the flag again.
-     */
+    /* A lookup may walk a page table in MMIO. I/O is allowed between TBs. */
     cpu->neg.can_do_io = true;
-
-    TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+    if (proven) {
+        s = (TCGTBCPUState){ .pc = pc, .flags = flags, .cs_base = cs_base };
+    } else {
+        s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+    }
     s.cflags = tcg_supercache_normalize_cflags(curr_cflags(cpu));
 
     if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
@@ -650,10 +641,24 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     }
 
     if (unlikely(scp_active)) {
-        scp_lookup_hit(cpu, tb, s.pc, GETPC());     /* P3 hit */
+        scp_lookup_hit(cpu, tb, s.pc, proven ? retaddr : GETPC());
     }
     return tb->tc.ptr;
 }
+
+const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+{
+    return lookup_tb_ptr_with_state(env_cpu(env), false, 0, 0, 0, 0);
+}
+
+#ifndef CONFIG_USER_ONLY
+const void *tcg_lookup_tb_ptr_proven_state(CPUState *cpu, vaddr pc,
+                                           uint32_t flags, uint64_t cs_base,
+                                           uintptr_t retaddr)
+{
+    return lookup_tb_ptr_with_state(cpu, true, pc, flags, cs_base, retaddr);
+}
+#endif
 
 /* Return the current PC from CPU, which may be cached in TB. */
 static vaddr log_pc(CPUState *cpu, const TranslationBlock *tb)
