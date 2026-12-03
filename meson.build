@@ -4351,6 +4351,10 @@ foreach target : target_dirs
     if host_os == 'linux' and target_base_arch == 'arm' and 'CONFIG_TCG' in config_target
       link_args += ['-Wl,-u,scopt_arm_lookup_catalog_v1']
       link_args += cc.get_supported_link_arguments('-Wl,--export-dynamic-symbol=scopt_arm_lookup_catalog_v1')
+      if host_machine.cpu_family() == 'x86_64'
+        link_args += ['-Wl,-u,scopt_tlb_read_group_v1']
+        link_args += cc.get_supported_link_arguments('-Wl,--export-dynamic-symbol=scopt_tlb_read_group_v1')
+      endif
     endif
     t = target_system_arch[target_base_arch].apply(config_target, strict: false)
     arch_srcs += t.sources()

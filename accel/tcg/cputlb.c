@@ -126,6 +126,20 @@ static inline uint64_t tlb_addr_write(const CPUTLBEntry *entry)
     return tlb_read_idx(entry, MMU_DATA_STORE);
 }
 
+#if defined(__x86_64__) && defined(__linux__)
+/*
+ * Offline scopt producer ABI, exported by the ARM system build. A plain
+ * read tag describes the entire guest page with one addend. Slow/subpage
+ * entries cannot compare equal to an aligned page. Both fill and victim
+ * promotion put the entry in the primary slot selected by tlb_index().
+ * Invalidate this ABI if these semantics change.
+ */
+const uint32_t scopt_tlb_read_group_v1[] = {
+    1, CPU_TLB_DYN_MIN_BITS, TLB_FLAGS_MASK, sizeof(CPUTLBEntry),
+    offsetof(CPUTLBEntry, addr_read), offsetof(CPUTLBEntry, addend)
+};
+#endif
+
 /* Find the TLB index corresponding to the mmu_idx + address pair.  */
 static inline uintptr_t tlb_index(CPUState *cpu, uintptr_t mmu_idx,
                                   vaddr addr)
