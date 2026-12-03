@@ -56,6 +56,9 @@ meson_options_help() {
   printf "%s\n" '  --enable-tcg-compact-firmware-index'
   printf "%s\n" '                           store 32-bit TB offsets in the firmware PC index'
   printf "%s\n" '                           on 64-bit hosts'
+  printf "%s\n" '  --enable-tcg-firmware-entry-bias'
+  printf "%s\n" '                           derive validated firmware TB entries from compact'
+  printf "%s\n" '                           slot offsets'
   printf "%s\n" '  --enable-tcg-icount-aio-deadlines'
   printf "%s\n" '                           skip empty AioContext virtual timer lists at TCG'
   printf "%s\n" '                           icount deadlines'
@@ -522,6 +525,8 @@ _meson_option_parse() {
     --disable-tcg-arm-tb-state) printf "%s" -Dtcg_arm_tb_state=false ;;
     --enable-tcg-compact-firmware-index) printf "%s" -Dtcg_compact_firmware_index=true ;;
     --disable-tcg-compact-firmware-index) printf "%s" -Dtcg_compact_firmware_index=false ;;
+    --enable-tcg-firmware-entry-bias) printf "%s" -Dtcg_firmware_entry_bias=true ;;
+    --disable-tcg-firmware-entry-bias) printf "%s" -Dtcg_firmware_entry_bias=false ;;
     --enable-tcg-icount-aio-deadlines) printf "%s" -Dtcg_icount_aio_deadlines=true ;;
     --disable-tcg-icount-aio-deadlines) printf "%s" -Dtcg_icount_aio_deadlines=false ;;
     --enable-tcg-icount-aio-scan) printf "%s" -Dtcg_icount_aio_scan=true ;;

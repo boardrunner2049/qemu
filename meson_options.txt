@@ -87,6 +87,8 @@ option('tcg_arm_tb_state', type: 'boolean', value: false,
        description: 'per-vCPU ARM TB state getter selection for linked scopt catalogs')
 option('tcg_compact_firmware_index', type: 'boolean', value: false,
        description: 'store 32-bit TB offsets in the firmware PC index on 64-bit hosts')
+option('tcg_firmware_entry_bias', type: 'boolean', value: false,
+       description: 'derive validated firmware TB entries from compact slot offsets')
 option('tcg_icount_aio_deadlines', type: 'boolean', value: false,
        description: 'skip empty AioContext virtual timer lists at TCG icount deadlines')
 option('tcg_icount_aio_scan', type: 'boolean', value: false,

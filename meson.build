@@ -2542,6 +2542,11 @@ if have_tcg
   config_host_data.set('CONFIG_TCG_COMPACT_FIRMWARE_INDEX',
                        have_system and get_option('tcg_compact_firmware_index') and
                        cc.sizeof('void *') == 8)
+  if get_option('tcg_firmware_entry_bias') and (not have_system or
+      not get_option('tcg_compact_firmware_index') or cc.sizeof('void *') != 8)
+    error('tcg_firmware_entry_bias requires system TCG, a 64-bit host and tcg_compact_firmware_index')
+  endif
+  config_host_data.set('CONFIG_TCG_FIRMWARE_ENTRY_BIAS', get_option('tcg_firmware_entry_bias'))
   config_host_data.set('CONFIG_TCG_ICOUNT_AIO_DEADLINES', have_system and
                        (get_option('tcg_icount_aio_deadlines') or
                         get_option('tcg_icount_aio_scan')))

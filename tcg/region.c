@@ -79,6 +79,9 @@ static struct tcg_region_state region;
 
 #if defined(CONFIG_TCG_COMPACT_FIRMWARE_INDEX) && !defined(CONFIG_USER_ONLY)
 uintptr_t tcg_firmware_slot_bias;
+#ifdef CONFIG_TCG_FIRMWARE_ENTRY_BIAS
+uintptr_t tcg_firmware_entry_bias;
+#endif
 #endif
 
 /*
@@ -807,6 +810,12 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_threads)
 #if defined(CONFIG_TCG_COMPACT_FIRMWARE_INDEX) && !defined(CONFIG_USER_ONLY)
     /* Reserve offset zero for an empty slot, including after invalidation. */
     tcg_firmware_slot_bias = (uintptr_t)region.start_aligned - 1;
+#ifdef CONFIG_TCG_FIRMWARE_ENTRY_BIAS
+    /* tcg_tb_alloc aligns both the writable descriptor and its following code.
+     * The executable alias is fixed by alloc_code_gen_buffer above. */
+    tcg_firmware_entry_bias = tcg_firmware_slot_bias + tcg_splitwx_diff
+        + ROUND_UP(sizeof(TranslationBlock), qemu_icache_linesize);
+#endif
 #endif
 
     /* Request large pages for the buffer and the splitwx.  */

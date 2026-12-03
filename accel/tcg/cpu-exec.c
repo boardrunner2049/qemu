@@ -432,6 +432,26 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
     return tb;
 }
 
+#if defined(CONFIG_TCG_FIRMWARE_ENTRY_BIAS) && !defined(CONFIG_USER_ONLY)
+#define TB_FW_DERIVE_ENTRY 1
+#else
+#define TB_FW_DERIVE_ENTRY 0
+#endif
+
+#if TB_FW_DERIVE_ENTRY
+static inline TranslationBlock *tb_small_lookup(CPUJumpCache *jc, uint32_t hash,
+                                              TCGTBCPUState s)
+{
+    TranslationBlock *tb = qatomic_read(&jc->array[hash].tb);
+
+    if (tb && jc->array[hash].pc == s.pc && tb->cs_base == s.cs_base &&
+        tb->flags == s.flags && tb_cflags(tb) == s.cflags) {
+        return tb;
+    }
+    return NULL;
+}
+#endif
+
 #ifndef CONFIG_USER_ONLY
 static inline TBFirmwareSlot tb_fw_encode(TranslationBlock *tb)
 {
@@ -460,13 +480,47 @@ static void tb_fw_store(CPUJumpCache *jc, vaddr pc, TranslationBlock *tb)
 {
     size_t index = (pc - jc->fw_base) >> 1;
 
+#if TB_FW_DERIVE_ENTRY
+    TBFirmwareSlot slot = tb_fw_encode(tb);
+
+    if ((uintptr_t)tb->tc.ptr != tcg_firmware_entry_bias + slot) {
+        slot = 0;
+    }
+    if (!slot) {
+        uint32_t hash = tb_jmp_cache_hash_func(pc);
+
+        /* Private entries and distant TBs retain their actual host pointer.
+         * The normal invalidation paths retire this existing jump-cache slot. */
+        jc->array[hash].pc = pc;
+        qatomic_set(&jc->array[hash].tb, tb);
+    }
+    qatomic_set(&jc->fw_slots[index], slot);
+#else
     qatomic_set(&jc->fw_slots[index], tb_fw_encode(tb));
+#endif
     qatomic_store_release(&jc->fw_populated[index / TB_FW_PAGE_SLOTS], true);
 }
+
+#if TB_FW_DERIVE_ENTRY
+static __attribute__((noinline)) TranslationBlock *
+tb_fw_miss(CPUState *cpu, CPUJumpCache *jc, TCGTBCPUState s)
+{
+    uint32_t hash = tb_jmp_cache_hash_func(s.pc);
+    TranslationBlock *tb = tb_small_lookup(jc, hash, s);
+
+    if (!tb) {
+        tb = tb_htable_lookup(cpu, s);
+        if (tb && tb_cflags(tb) == s.cflags) {
+            tb_fw_store(jc, s.pc, tb);
+        }
+    }
+    return tb;
+}
+#endif
 #endif
 
 /**
- * tb_lookup:
+ * tb_lookup_entry:
  * @cpu: CPU that will execute the returned translation block
  * @pc: guest PC
  * @cs_base: arch-specific value associated with translation block
@@ -480,7 +534,11 @@ static void tb_fw_store(CPUJumpCache *jc, vaddr pc, TranslationBlock *tb)
  * Returns: an existing translation block or NULL.
  */
 static inline QEMU_ALWAYS_INLINE TranslationBlock *
+#if TB_FW_DERIVE_ENTRY
+tb_lookup_entry(CPUState *cpu, TCGTBCPUState s, const void **entry)
+#else
 tb_lookup(CPUState *cpu, TCGTBCPUState s)
+#endif
 {
     TranslationBlock *tb;
     CPUJumpCache *jc;
@@ -498,40 +556,81 @@ tb_lookup(CPUState *cpu, TCGTBCPUState s)
         tb = tb_fw_decode(slot);
         if (likely(slot && tb->cs_base == s.cs_base && tb->flags == s.flags &&
                    tb_cflags(tb) == s.cflags)) {
+#if TB_FW_DERIVE_ENTRY
+            if (entry) {
+                *entry = (const void *)(tcg_firmware_entry_bias + slot);
+            }
+            goto checked;
+#else
             goto hit;
+#endif
         }
+#if TB_FW_DERIVE_ENTRY
+        tb = tb_fw_miss(cpu, jc, s);
+        goto ordinary;
+#else
         tb = tb_htable_lookup(cpu, s);
         if (tb && tb_cflags(tb) == s.cflags) {
             tb_fw_store(jc, s.pc, tb);
         }
         return tb;
+#endif
     }
 #endif
     hash = tb_jmp_cache_hash_func(s.pc);
+#if TB_FW_DERIVE_ENTRY
+    tb = tb_small_lookup(jc, hash, s);
+    if (likely(tb)) {
+#else
     tb = qatomic_read(&jc->array[hash].tb);
     if (likely(tb &&
                jc->array[hash].pc == s.pc &&
                tb->cs_base == s.cs_base &&
                tb->flags == s.flags &&
                tb_cflags(tb) == s.cflags)) {
+#endif
         goto hit;
     }
 
     tb = tb_htable_lookup(cpu, s);
     if (!tb || tb_cflags(tb) != s.cflags) {
+#if TB_FW_DERIVE_ENTRY
+        goto ordinary;
+#else
         return tb;
+#endif
     }
 
     jc->array[hash].pc = s.pc;
     qatomic_set(&jc->array[hash].tb, tb);
 
 hit:
+#if TB_FW_DERIVE_ENTRY
+    if (entry) {
+        *entry = tb->tc.ptr;
+    }
+checked:
+#endif
     /*
      * As long as tb is not NULL, the contents are consistent.  Therefore,
      * the virtual PC has to match for non-CF_PCREL translations.
      */
     assert((tb_cflags(tb) & CF_PCREL) || tb->pc == s.pc);
     return tb;
+
+#if TB_FW_DERIVE_ENTRY
+ordinary:
+    if (entry && tb) {
+        *entry = tb->tc.ptr;
+    }
+    return tb;
+}
+
+static inline QEMU_ALWAYS_INLINE TranslationBlock *
+tb_lookup(CPUState *cpu, TCGTBCPUState s)
+{
+    return tb_lookup_entry(cpu, s, NULL);
+#endif
 }
 
 static void log_cpu_exec(vaddr pc, CPUState *cpu,
@@ -639,6 +738,9 @@ static inline QEMU_ALWAYS_INLINE const void *
 lookup_tb_ptr_with_state(CPUState *cpu, bool proven, vaddr pc,
                          uint32_t flags, uint64_t cs_base, uintptr_t retaddr)
 {
+#if TB_FW_DERIVE_ENTRY
+    const void *entry = NULL;
+#endif
     TranslationBlock *tb;
     TCGTBCPUState s;
 
@@ -655,7 +757,11 @@ lookup_tb_ptr_with_state(CPUState *cpu, bool proven, vaddr pc,
         cpu_loop_exit(cpu);
     }
 
+#if TB_FW_DERIVE_ENTRY
+    tb = tb_lookup_entry(cpu, s, &entry);
+#else
     tb = tb_lookup(cpu, s);
+#endif
     if (tb == NULL) {
         if (unlikely(scp_active)) {
             scp_lookup_miss();          /* P3 miss */
@@ -670,7 +776,11 @@ lookup_tb_ptr_with_state(CPUState *cpu, bool proven, vaddr pc,
     if (unlikely(scp_active)) {
         scp_lookup_hit(cpu, tb, s.pc, proven ? retaddr : GETPC());
     }
+#if TB_FW_DERIVE_ENTRY
+    return entry;
+#else
     return tb->tc.ptr;
+#endif
 }
 
 const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
