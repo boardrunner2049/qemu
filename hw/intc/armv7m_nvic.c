@@ -107,7 +107,7 @@ static bool nvic_rettobase(NVICState *s)
     int irq, nhand = 0;
     bool check_sec = arm_feature(&s->cpu->env, ARM_FEATURE_M_SECURITY);
 
-    for (irq = ARMV7M_EXCP_RESET; irq < s->num_irq; irq++) {
+    for (irq = ARMV7M_EXCP_RESET; irq < s->scan_limit; irq++) {
         if (s->vectors[irq].active ||
             (check_sec && irq < NVIC_INTERNAL_VECTORS &&
              s->sec_vectors[irq].active)) {
@@ -306,7 +306,7 @@ static void nvic_recompute_state(NVICState *s)
         return;
     }
 
-    for (i = 1; i < s->num_irq; i++) {
+    for (i = 1; i < s->scan_limit; i++) {
         VecInfo *vec = &s->vectors[i];
 
         if (vec->enabled && vec->pending && vec->prio < pend_prio) {
@@ -2365,6 +2365,13 @@ static MemTxResult nvic_sysreg_write(void *opaque, hwaddr addr,
             if (value & (1 << i) &&
                 (attrs.secure || s->itns[startvec + i])) {
                 s->vectors[startvec + i].enabled = setval;
+                /*
+                 * An external exception can become active only after it is
+                 * enabled. Disabling it while active keeps it in the scan.
+                 */
+                if (setval && startvec + i >= s->scan_limit) {
+                    s->scan_limit = startvec + i + 1;
+                }
             }
         }
         nvic_irq_update(s);
@@ -2470,11 +2477,20 @@ static const MemoryRegionOps nvic_sysreg_ops = {
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
+static void nvic_reset_scan_limit(NVICState *s)
+{
+    s->scan_limit = s->bounded_scan &&
+        !arm_feature(&s->cpu->env, ARM_FEATURE_M_SECURITY) ?
+        NVIC_FIRST_IRQ : s->num_irq;
+}
+
 static int nvic_post_load(void *opaque, int version_id)
 {
     NVICState *s = opaque;
     unsigned i;
     int resetprio;
+
+    nvic_reset_scan_limit(s);
 
     /* Check for out of range priority settings */
     resetprio = arm_feature(&s->cpu->env, ARM_FEATURE_V8) ? -4 : -3;
@@ -2487,6 +2503,10 @@ static int nvic_post_load(void *opaque, int version_id)
     for (i = ARMV7M_EXCP_MEM; i < s->num_irq; i++) {
         if (s->vectors[i].prio & ~0xff) {
             return 1;
+        }
+        if (i >= s->scan_limit && (s->vectors[i].enabled ||
+                                   s->vectors[i].active)) {
+            s->scan_limit = i + 1;
         }
     }
 
@@ -2573,6 +2593,7 @@ static const VMStateDescription vmstate_nvic = {
 static const Property props_nvic[] = {
     /* Number of external IRQ lines (so excluding the 16 internal exceptions) */
     DEFINE_PROP_UINT32("num-irq", NVICState, num_irq, 64),
+    DEFINE_PROP_BOOL("bounded-scan", NVICState, bounded_scan, false),
     /*
      * Number of the maximum priority bits that can be used. 0 means
      * to use a reasonable default.
@@ -2587,6 +2608,7 @@ static void armv7m_nvic_reset(DeviceState *dev)
 
     memset(s->vectors, 0, sizeof(s->vectors));
     memset(s->sec_vectors, 0, sizeof(s->sec_vectors));
+    nvic_reset_scan_limit(s);
     s->prigroup[M_REG_NS] = 0;
     s->prigroup[M_REG_S] = 0;
 
@@ -2689,6 +2711,7 @@ static void armv7m_nvic_realize(DeviceState *dev, Error **errp)
 
     /* include space for internal exception vectors */
     s->num_irq += NVIC_FIRST_IRQ;
+    nvic_reset_scan_limit(s);
 
     if (s->num_prio_bits == 0) {
         /*

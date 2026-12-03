@@ -79,6 +79,9 @@ struct NVICState {
     MemoryRegion sysregmem;
 
     uint32_t num_irq;
+    /* Exclusive bound for enabled or active external exception numbers. */
+    uint16_t scan_limit;
+    bool bounded_scan;
     qemu_irq excpout;
     qemu_irq sysresetreq;
 };
