@@ -27,6 +27,12 @@
  */
 typedef TCGTBCPUState (*TBStateGetter)(CPUState *cpu);
 
+#ifdef CONFIG_TCG_COMPACT_FIRMWARE_INDEX
+typedef uint32_t TBFirmwareSlot;
+#else
+typedef TranslationBlock *TBFirmwareSlot;
+#endif
+
 typedef struct CPUJumpCache {
     struct rcu_head rcu;
     struct {
@@ -37,7 +43,7 @@ typedef struct CPUJumpCache {
     vaddr fw_base;
     size_t fw_span;
     size_t fw_npages;
-    TranslationBlock **fw_slots;
+    TBFirmwareSlot *fw_slots;
     /*
      * Once set, each marker stays set until teardown. Concurrent invalidators
      * independently clear all slots in a leaf before returning.
@@ -77,7 +83,7 @@ static inline void tb_fw_clear_leaf(CPUJumpCache *jc, size_t leaf)
         size_t first = leaf * TB_FW_PAGE_SLOTS;
 
         for (size_t i = first; i < first + TB_FW_PAGE_SLOTS; i++) {
-            qatomic_set(&jc->fw_slots[i], NULL);
+            qatomic_set(&jc->fw_slots[i], 0);
         }
     }
 }

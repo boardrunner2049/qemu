@@ -77,6 +77,10 @@ struct tcg_region_state {
 
 static struct tcg_region_state region;
 
+#if defined(CONFIG_TCG_COMPACT_FIRMWARE_INDEX) && !defined(CONFIG_USER_ONLY)
+uintptr_t tcg_firmware_slot_bias;
+#endif
+
 /*
  * This is an array of struct tcg_region_tree's, with padding.
  * We use void * to simplify the computation of region_trees[i]; each
@@ -799,6 +803,11 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_threads)
 
     have_prot = alloc_code_gen_buffer(tb_size, splitwx, &error_fatal);
     assert(have_prot >= 0);
+
+#if defined(CONFIG_TCG_COMPACT_FIRMWARE_INDEX) && !defined(CONFIG_USER_ONLY)
+    /* Reserve offset zero for an empty slot, including after invalidation. */
+    tcg_firmware_slot_bias = (uintptr_t)region.start_aligned - 1;
+#endif
 
     /* Request large pages for the buffer and the splitwx.  */
     qemu_madvise(region.start_aligned, region.total_size, QEMU_MADV_HUGEPAGE);

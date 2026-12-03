@@ -53,6 +53,9 @@ meson_options_help() {
   printf "%s\n" '  --enable-tcg-arm-tb-state'
   printf "%s\n" '                           per-vCPU ARM TB state getter selection for linked'
   printf "%s\n" '                           scopt catalogs'
+  printf "%s\n" '  --enable-tcg-compact-firmware-index'
+  printf "%s\n" '                           store 32-bit TB offsets in the firmware PC index'
+  printf "%s\n" '                           on 64-bit hosts'
   printf "%s\n" '  --enable-tcg-icount-aio-deadlines'
   printf "%s\n" '                           skip empty AioContext virtual timer lists at TCG'
   printf "%s\n" '                           icount deadlines'
@@ -517,6 +520,8 @@ _meson_option_parse() {
     --tcg-helper-spec-object=*) quote_sh "-Dtcg_helper_spec_object=$2" ;;
     --enable-tcg-arm-tb-state) printf "%s" -Dtcg_arm_tb_state=true ;;
     --disable-tcg-arm-tb-state) printf "%s" -Dtcg_arm_tb_state=false ;;
+    --enable-tcg-compact-firmware-index) printf "%s" -Dtcg_compact_firmware_index=true ;;
+    --disable-tcg-compact-firmware-index) printf "%s" -Dtcg_compact_firmware_index=false ;;
     --enable-tcg-icount-aio-deadlines) printf "%s" -Dtcg_icount_aio_deadlines=true ;;
     --disable-tcg-icount-aio-deadlines) printf "%s" -Dtcg_icount_aio_deadlines=false ;;
     --enable-tcg-icount-aio-scan) printf "%s" -Dtcg_icount_aio_scan=true ;;

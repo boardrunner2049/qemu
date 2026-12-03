@@ -2539,6 +2539,9 @@ config_host_data.set('CONFIG_SOLARIS', host_os == 'sunos')
 if have_tcg
   config_host_data.set('CONFIG_TCG', 1)
   config_host_data.set('CONFIG_TCG_ARM_TB_STATE', get_option('tcg_arm_tb_state'))
+  config_host_data.set('CONFIG_TCG_COMPACT_FIRMWARE_INDEX',
+                       have_system and get_option('tcg_compact_firmware_index') and
+                       cc.sizeof('void *') == 8)
   config_host_data.set('CONFIG_TCG_ICOUNT_AIO_DEADLINES', have_system and
                        (get_option('tcg_icount_aio_deadlines') or
                         get_option('tcg_icount_aio_scan')))

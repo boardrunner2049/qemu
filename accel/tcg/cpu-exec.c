@@ -433,12 +433,34 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
 }
 
 #ifndef CONFIG_USER_ONLY
+static inline TBFirmwareSlot tb_fw_encode(TranslationBlock *tb)
+{
+#ifdef CONFIG_TCG_COMPACT_FIRMWARE_INDEX
+    uintptr_t offset = (uintptr_t)tb - tcg_firmware_slot_bias;
+
+    /* Foreign or distant TBs use ordinary lookup on their next visit. */
+    return offset <= UINT32_MAX ? offset : 0;
+#else
+    return tb;
+#endif
+}
+
+/* Only a nonzero slot may be dereferenced. */
+static inline TranslationBlock *tb_fw_decode(TBFirmwareSlot slot)
+{
+#ifdef CONFIG_TCG_COMPACT_FIRMWARE_INDEX
+    return (TranslationBlock *)(tcg_firmware_slot_bias + slot);
+#else
+    return slot;
+#endif
+}
+
 /* Publish the slot before recording that this leaf needs invalidation. */
 static void tb_fw_store(CPUJumpCache *jc, vaddr pc, TranslationBlock *tb)
 {
     size_t index = (pc - jc->fw_base) >> 1;
 
-    qatomic_set(&jc->fw_slots[index], tb);
+    qatomic_set(&jc->fw_slots[index], tb_fw_encode(tb));
     qatomic_store_release(&jc->fw_populated[index / TB_FW_PAGE_SLOTS], true);
 }
 #endif
@@ -471,9 +493,10 @@ tb_lookup(CPUState *cpu, TCGTBCPUState s)
 #ifndef CONFIG_USER_ONLY
     if (tb_fw_contains(jc, s.pc)) {
         size_t index = (s.pc - jc->fw_base) >> 1;
+        TBFirmwareSlot slot = qatomic_read(&jc->fw_slots[index]);
 
-        tb = qatomic_read(&jc->fw_slots[index]);
-        if (likely(tb && tb->cs_base == s.cs_base && tb->flags == s.flags &&
+        tb = tb_fw_decode(slot);
+        if (likely(slot && tb->cs_base == s.cs_base && tb->flags == s.flags &&
                    tb_cflags(tb) == s.cflags)) {
             goto hit;
         }
@@ -1739,7 +1762,7 @@ void tcg_set_thumb_jmp_range(CPUState *cs, uint64_t first, uint64_t last)
     size_t span, npages;
 
     /*
-     * Limit the guest span to 16 MiB (64 MiB of slots on a 64-bit host).
+     * At most 16 MiB of guest code: one slot per Thumb halfword.
      * Larger spans use the ordinary cache.
      */
     if (!jc || jc->fw_span || last < first || last - base >= 16 * MiB ||
@@ -1748,7 +1771,7 @@ void tcg_set_thumb_jmp_range(CPUState *cs, uint64_t first, uint64_t last)
     }
     span = last - base + 1;
     npages = DIV_ROUND_UP(span, 2 * TB_FW_PAGE_SLOTS);
-    jc->fw_slots = g_try_new0(TranslationBlock *, npages * TB_FW_PAGE_SLOTS);
+    jc->fw_slots = g_try_new0(TBFirmwareSlot, npages * TB_FW_PAGE_SLOTS);
     jc->fw_populated = g_try_new0(bool, npages);
     if (!jc->fw_slots || !jc->fw_populated) {
         g_clear_pointer(&jc->fw_populated, g_free);
