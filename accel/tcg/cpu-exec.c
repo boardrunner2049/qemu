@@ -35,6 +35,7 @@
 #include "exec/translation-block.h"
 #include "tcg/tcg.h"
 #include "tcg/supercache.h"
+#include "tcg/helper-specialize.h"
 #include "accel/tcg/sc-profile.h"
 #include "qemu/atomic.h"
 #include "qemu/rcu.h"
@@ -623,7 +624,7 @@ lookup_tb_ptr_with_state(CPUState *cpu, bool proven, vaddr pc,
     if (proven) {
         s = (TCGTBCPUState){ .pc = pc, .flags = flags, .cs_base = cs_base };
     } else {
-        s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+        s = tcg_tb_state_getter(cpu)(cpu);
     }
     s.cflags = tcg_supercache_normalize_cflags(curr_cflags(cpu));
 
@@ -829,7 +830,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
         g_assert(!cpu->running);
         cpu->running = true;
 
-        TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+        TCGTBCPUState s = tcg_tb_state_getter(cpu)(cpu);
         s.cflags = tcg_supercache_normalize_cflags(curr_cflags(cpu));
 
         /* Execute in a serial context. */
@@ -1490,7 +1491,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 
         while (!cpu_handle_interrupt(cpu, &last_tb)) {
             TranslationBlock *tb;
-            TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+            TCGTBCPUState s = tcg_tb_state_getter(cpu)(cpu);
             s.cflags = cpu->cflags_next_tb;
 
             /*
@@ -1699,6 +1700,9 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
     }
 
     cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
+#ifndef CONFIG_USER_ONLY
+    cpu->tb_jmp_cache->get_tb_cpu_state = cpu->cc->tcg_ops->get_tb_cpu_state;
+#endif
     tlb_init(cpu);
 #ifndef CONFIG_USER_ONLY
     tcg_iommu_init_notifier_list(cpu);
@@ -1707,6 +1711,16 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
 
     return true;
 }
+
+#ifndef CONFIG_USER_ONLY
+bool tcg_configure_arm_tb_getter(CPUState *cpu, const char *cpu_type,
+                                uint64_t features, uint64_t features_offset,
+                                Error **errp)
+{
+    return tcg_choose_arm_tb_getter(cpu_type, features, features_offset,
+                                   &cpu->tb_jmp_cache->get_tb_cpu_state, errp);
+}
+#endif
 
 #ifndef CONFIG_USER_ONLY
 void tcg_set_thumb_jmp_range(CPUState *cs, uint64_t first, uint64_t last)

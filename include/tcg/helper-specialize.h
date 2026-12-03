@@ -33,7 +33,21 @@ void tcg_register_helper_specialization_sites(
 /* A linked catalog may specialize reads of the ARM CPU feature word. */
 void tcg_register_arm_helper_model_v1(const char *cpu_type, uint64_t features,
                                       uint64_t features_offset);
+/* CPU-local TB getters are selected after model properties have been realized.
+ * The optional getter catalog does not impose a CPU requirement on the VM. */
+struct CPUState;
+struct TCGTBCPUState;
+typedef struct TCGTBCPUState (*TCGArmTBGetter)(struct CPUState *cpu);
+void tcg_register_arm_tb_getters_v1(const char *cpu_type, uint64_t features,
+                                    uint64_t features_offset,
+                                    TCGArmTBGetter live, TCGArmTBGetter folded);
 struct Error;
+bool tcg_choose_arm_tb_getter(const char *cpu_type, uint64_t features,
+                             uint64_t features_offset, TCGArmTBGetter *getter,
+                             struct Error **errp);
+bool tcg_configure_arm_tb_getter(struct CPUState *cpu, const char *cpu_type,
+                                uint64_t features, uint64_t features_offset,
+                                struct Error **errp);
 bool tcg_check_arm_helper_model(const char *cpu_type, uint64_t features,
                                 uint64_t features_offset, struct Error **errp);
 bool tcg_helper_specialization_enabled(void);

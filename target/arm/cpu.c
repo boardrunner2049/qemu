@@ -2526,6 +2526,14 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
                                     offsetof(CPUARMState, features), errp)) {
         return;
     }
+#ifndef CONFIG_USER_ONLY
+    if (tcg_enabled() &&
+        !tcg_configure_arm_tb_getter(cs, object_get_typename(OBJECT(cpu)),
+                                     env->features, offsetof(CPUARMState, features),
+                                     errp)) {
+        return;
+    }
+#endif
 #endif
 
 #ifndef CONFIG_USER_ONLY

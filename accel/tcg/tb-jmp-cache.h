@@ -10,6 +10,7 @@
 #define ACCEL_TCG_TB_JMP_CACHE_H
 
 #include "qemu/rcu.h"
+#include "accel/tcg/cpu-ops.h"
 #include "exec/cpu-common.h"
 
 #define TB_JMP_CACHE_BITS 12
@@ -24,6 +25,8 @@
  * non-NULL value of 'tb'.  Strictly speaking pc is only needed for
  * CF_PCREL, but it's used always for simplicity.
  */
+typedef TCGTBCPUState (*TBStateGetter)(CPUState *cpu);
+
 typedef struct CPUJumpCache {
     struct rcu_head rcu;
     struct {
@@ -40,8 +43,20 @@ typedef struct CPUJumpCache {
      * independently clear all slots in a leaf before returning.
      */
     bool *fw_populated;
+    /* Selected once on realization. Flushes clear TB entries, not this method. */
+    TBStateGetter get_tb_cpu_state;
 #endif
 } CPUJumpCache;
+
+/* Return the method so the caller supplies its own aggregate return slot. */
+static inline TBStateGetter tcg_tb_state_getter(CPUState *cpu)
+{
+#ifndef CONFIG_USER_ONLY
+    return cpu->tb_jmp_cache->get_tb_cpu_state;
+#else
+    return cpu->cc->tcg_ops->get_tb_cpu_state;
+#endif
+}
 
 #ifndef CONFIG_USER_ONLY
 static inline bool tb_fw_contains(const CPUJumpCache *jc, vaddr pc)

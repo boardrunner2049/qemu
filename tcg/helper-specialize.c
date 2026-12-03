@@ -24,6 +24,49 @@ static const char *arm_model_type;
 static uint64_t arm_model_features;
 static uint64_t arm_model_features_offset;
 
+static struct {
+    const char *cpu_type;
+    uint64_t features;
+    uint64_t features_offset;
+    TCGArmTBGetter live;
+    TCGArmTBGetter folded;
+} arm_getters;
+
+void tcg_register_arm_tb_getters_v1(const char *cpu_type, uint64_t features,
+                                    uint64_t features_offset,
+                                    TCGArmTBGetter live, TCGArmTBGetter folded)
+{
+    g_assert(!configured && !arm_getters.cpu_type && cpu_type && *cpu_type);
+    g_assert(live && folded);
+    arm_getters.cpu_type = cpu_type;
+    arm_getters.features = features;
+    arm_getters.features_offset = features_offset;
+    arm_getters.live = live;
+    arm_getters.folded = folded;
+}
+
+bool tcg_choose_arm_tb_getter(const char *cpu_type, uint64_t features,
+                             uint64_t features_offset, TCGArmTBGetter *getter,
+                             Error **errp)
+{
+    const char *mode = g_getenv("QEMU_TCG_ARM_TB_STATE");
+
+    if (!mode || !strcmp(mode, "original")) {
+        return true;
+    }
+    if (strcmp(mode, "llvm-o3") && strcmp(mode, "model")) {
+        error_setg(errp, "QEMU_TCG_ARM_TB_STATE must be original, llvm-o3 or model");
+        return false;
+    }
+    if (arm_getters.cpu_type && !strcmp(cpu_type, arm_getters.cpu_type) &&
+        features == arm_getters.features &&
+        features_offset == arm_getters.features_offset &&
+        tcg_helper_specialization_enabled()) {
+        *getter = !strcmp(mode, "model") ? arm_getters.folded : arm_getters.live;
+    }
+    return true;
+}
+
 void tcg_register_arm_helper_model_v1(const char *cpu_type, uint64_t features,
                                       uint64_t features_offset)
 {
