@@ -1700,7 +1700,7 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
     }
 
     cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
-#ifndef CONFIG_USER_ONLY
+#if defined(CONFIG_TCG_ARM_TB_STATE) && !defined(CONFIG_USER_ONLY)
     cpu->tb_jmp_cache->get_tb_cpu_state = cpu->cc->tcg_ops->get_tb_cpu_state;
 #endif
     tlb_init(cpu);
@@ -1717,8 +1717,19 @@ bool tcg_configure_arm_tb_getter(CPUState *cpu, const char *cpu_type,
                                 uint64_t features, uint64_t features_offset,
                                 Error **errp)
 {
+#ifdef CONFIG_TCG_ARM_TB_STATE
     return tcg_choose_arm_tb_getter(cpu_type, features, features_offset,
                                    &cpu->tb_jmp_cache->get_tb_cpu_state, errp);
+#else
+    const char *mode = g_getenv("QEMU_TCG_ARM_TB_STATE");
+
+    if (mode && strcmp(mode, "original")) {
+        error_setg(errp, "QEMU_TCG_ARM_TB_STATE=%s requires a QEMU built with "
+                   "--enable-tcg-arm-tb-state", mode);
+        return false;
+    }
+    return true;
+#endif
 }
 #endif
 

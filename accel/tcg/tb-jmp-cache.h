@@ -43,15 +43,17 @@ typedef struct CPUJumpCache {
      * independently clear all slots in a leaf before returning.
      */
     bool *fw_populated;
+#ifdef CONFIG_TCG_ARM_TB_STATE
     /* Selected once on realization. Flushes clear TB entries, not this method. */
     TBStateGetter get_tb_cpu_state;
+#endif
 #endif
 } CPUJumpCache;
 
 /* Return the method so the caller supplies its own aggregate return slot. */
 static inline TBStateGetter tcg_tb_state_getter(CPUState *cpu)
 {
-#ifndef CONFIG_USER_ONLY
+#if defined(CONFIG_TCG_ARM_TB_STATE) && !defined(CONFIG_USER_ONLY)
     return cpu->tb_jmp_cache->get_tb_cpu_state;
 #else
     return cpu->cc->tcg_ops->get_tb_cpu_state;
