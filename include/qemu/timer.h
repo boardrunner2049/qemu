@@ -202,6 +202,13 @@ int64_t qemu_clock_deadline_ns_all(QEMUClockType type, int attr_mask);
  */
 void qemu_clock_notify(QEMUClockType type);
 
+#ifdef CONFIG_TCG_ICOUNT_AIO_DEADLINES
+/* Called at AioContext creation, before the context can be used. */
+void timerlist_set_icount_aio_owner(QEMUTimerList *timer_list);
+/* Notify virtual timer lists at an icount deadline while holding the BQL. */
+void qemu_clock_notify_icount_deadline(void);
+#endif
+
 /**
  * qemu_clock_enable:
  * @type: the clock type

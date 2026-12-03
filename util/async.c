@@ -608,6 +608,9 @@ AioContext *aio_context_new(Error **errp)
     ctx->thread_pool = NULL;
     qemu_rec_mutex_init(&ctx->lock);
     timerlistgroup_init(&ctx->tlg, aio_timerlist_notify, ctx);
+#ifdef CONFIG_TCG_ICOUNT_AIO_DEADLINES
+    timerlist_set_icount_aio_owner(ctx->tlg.tl[QEMU_CLOCK_VIRTUAL]);
+#endif
 
     ctx->poll_max_ns = 0;
     ctx->poll_grow = 0;

@@ -69,6 +69,9 @@ struct QEMUTimerList {
     QemuMutex active_timers_lock;
     QEMUTimer *active_timers;
     QLIST_ENTRY(QEMUTimerList) list;
+#ifdef CONFIG_TCG_ICOUNT_AIO_DEADLINES
+    bool icount_aio_owner;
+#endif
     QEMUTimerListNotifyCB *notify_cb;
     void *notify_opaque;
 
@@ -147,6 +150,44 @@ void qemu_clock_notify(QEMUClockType type)
         timerlist_notify(timer_list);
     }
 }
+
+#ifdef CONFIG_TCG_ICOUNT_AIO_DEADLINES
+void timerlist_set_icount_aio_owner(QEMUTimerList *timer_list)
+{
+    /* The monitor can create its AioContext before init_clocks(). */
+    assert(timer_list->clock == qemu_clock_ptr(QEMU_CLOCK_VIRTUAL));
+    timer_list->icount_aio_owner = true;
+}
+
+void qemu_clock_notify_icount_deadline(void)
+{
+    QEMUClock *clock = qemu_clock_ptr(QEMU_CLOCK_VIRTUAL);
+    QEMUTimerList *timer_list;
+
+    if (replay_mode != REPLAY_MODE_NONE) {
+        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+        return;
+    }
+    QLIST_FOREACH(timer_list, &clock->timerlists, list) {
+        if (timer_list->icount_aio_owner) {
+            bool empty;
+
+            /*
+             * A new head inserted after this check wakes its owner through
+             * timerlist_rearm(). Notify nonempty lists outside the lock.
+             * Other owners may need a notification even with no timers.
+             */
+            WITH_QEMU_LOCK_GUARD(&timer_list->active_timers_lock) {
+                empty = !timer_list->active_timers;
+            }
+            if (empty) {
+                continue;
+            }
+        }
+        timerlist_notify(timer_list);
+    }
+}
+#endif
 
 /* Disabling the clock will wait for related timerlists to stop
  * executing qemu_run_timers.  Thus, this functions should not

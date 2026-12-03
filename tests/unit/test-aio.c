@@ -18,6 +18,10 @@
 #include "qemu/error-report.h"
 #include "qemu/coroutine-core.h"
 #include "qemu/main-loop.h"
+#ifdef CONFIG_TCG_ICOUNT_AIO_DEADLINES
+#include "exec/replay-core.h"
+#include "iothread.h"
+#endif
 
 static AioContext *ctx;
 
@@ -825,6 +829,138 @@ static void test_worker_thread_co_enter(void)
     g_assert(!aio_poll(ctx, false));
 }
 
+#ifdef CONFIG_TCG_ICOUNT_AIO_DEADLINES
+static void count_deadlines(void *opaque, QEMUClockType type)
+{
+    unsigned *count = opaque;
+
+    g_assert_cmpint(type, ==, QEMU_CLOCK_VIRTUAL);
+    (*count)++;
+}
+
+static void unexpected_expiry(void *opaque)
+{
+    g_assert_not_reached();
+}
+
+static void test_icount_deadline_lists(void)
+{
+    unsigned count = 0;
+    AioContext *empty = aio_context_new(&error_abort);
+    AioContext *armed = aio_context_new(&error_abort);
+    QEMUTimerList *custom = timerlist_new(QEMU_CLOCK_VIRTUAL,
+                                         count_deadlines, &count);
+    QEMUTimer timer;
+
+    aio_timer_init(armed, &timer, QEMU_CLOCK_VIRTUAL, SCALE_NS,
+                   unexpected_expiry, NULL);
+    timer_mod_ns(&timer, INT64_MAX);
+    aio_notify_accept(armed);
+    aio_notify_accept(empty);
+    qemu_clock_notify_icount_deadline();
+    g_assert_true(qatomic_read(&armed->notified));
+    g_assert_false(qatomic_read(&empty->notified));
+    g_assert_cmpuint(count, ==, 1);
+
+    timer_del(&timer);
+    aio_notify_accept(armed);
+    qemu_clock_notify_icount_deadline();
+    g_assert_false(qatomic_read(&armed->notified));
+    g_assert_cmpuint(count, ==, 2);
+
+    qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+    g_assert_true(qatomic_read(&empty->notified));
+    g_assert_cmpuint(count, ==, 3);
+    aio_notify_accept(empty);
+    replay_mode = REPLAY_MODE_PLAY;
+    qemu_clock_notify_icount_deadline();
+    replay_mode = REPLAY_MODE_NONE;
+    g_assert_true(qatomic_read(&empty->notified));
+    g_assert_cmpuint(count, ==, 4);
+
+    timer_deinit(&timer);
+    timerlist_free(custom);
+    aio_context_unref(armed);
+    aio_context_unref(empty);
+}
+
+typedef struct {
+    GAsyncQueue *start;
+    GAsyncQueue *fired;
+    AioContext *ctx;
+    QEMUTimer timer;
+    bool anticipate;
+} DeadlineRace;
+
+static void deadline_pause_and_arm(void *opaque, QEMUClockType type)
+{
+    DeadlineRace *race = opaque;
+
+    /*
+     * The walk has already visited the empty worker list. Suspend it until
+     * another thread inserts the first timer and the worker runs it.
+     */
+    g_async_queue_push(race->start, race);
+    g_assert_true(g_async_queue_timeout_pop(race->fired,
+                                            5 * G_USEC_PER_SEC) == race);
+}
+
+static void *deadline_arm_timer(void *opaque)
+{
+    DeadlineRace *race = opaque;
+
+    g_assert_true(g_async_queue_pop(race->start) == race);
+    if (race->anticipate) {
+        timer_mod_anticipate_ns(&race->timer, 0);
+    } else {
+        timer_mod_ns(&race->timer, 0);
+    }
+    return NULL;
+}
+
+static void deadline_timer_fired(void *opaque)
+{
+    DeadlineRace *race = opaque;
+
+    g_assert_true(qemu_get_current_aio_context() == race->ctx);
+    g_async_queue_push(race->fired, race);
+}
+
+static void test_icount_deadline_race(gconstpointer anticipate)
+{
+    DeadlineRace race = { .anticipate = GPOINTER_TO_INT(anticipate) };
+    QEMUTimerList *pause;
+    IOThread *worker;
+    QemuThread producer;
+    gint64 limit;
+
+    qemu_clock_enable(QEMU_CLOCK_VIRTUAL, true);
+    race.start = g_async_queue_new();
+    race.fired = g_async_queue_new();
+    /* New timer lists are visited first. Create the worker after pause. */
+    pause = timerlist_new(QEMU_CLOCK_VIRTUAL, deadline_pause_and_arm, &race);
+    worker = iothread_new();
+    race.ctx = iothread_get_aio_context(worker);
+    aio_timer_init(race.ctx, &race.timer, QEMU_CLOCK_VIRTUAL, SCALE_NS,
+                   deadline_timer_fired, &race);
+    qemu_thread_create(&producer, "timer-producer", deadline_arm_timer, &race,
+                       QEMU_THREAD_JOINABLE);
+    limit = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (!qatomic_read(&race.ctx->notify_me)) {
+        g_assert_cmpint(g_get_monotonic_time(), <, limit);
+        g_usleep(100);
+    }
+    qemu_clock_notify_icount_deadline();
+    qemu_thread_join(&producer);
+    timer_deinit(&race.timer);
+    iothread_join(worker);
+    timerlist_free(pause);
+    g_async_queue_unref(race.start);
+    g_async_queue_unref(race.fired);
+    qemu_clock_enable(QEMU_CLOCK_VIRTUAL, false);
+}
+#endif
+
 /* End of tests.  */
 
 int main(int argc, char **argv)
@@ -835,6 +971,13 @@ int main(int argc, char **argv)
     while (g_main_context_iteration(NULL, false));
 
     g_test_init(&argc, &argv, NULL);
+#ifdef CONFIG_TCG_ICOUNT_AIO_DEADLINES
+    g_test_add_func("/aio/icount-deadline/lists", test_icount_deadline_lists);
+    g_test_add_data_func("/aio/icount-deadline/insert", GINT_TO_POINTER(0),
+                         test_icount_deadline_race);
+    g_test_add_data_func("/aio/icount-deadline/anticipate", GINT_TO_POINTER(1),
+                         test_icount_deadline_race);
+#endif
     g_test_add_func("/aio/bh/schedule",             test_bh_schedule);
     g_test_add_func("/aio/bh/schedule10",           test_bh_schedule10);
     g_test_add_func("/aio/bh/cancel",               test_bh_cancel);
