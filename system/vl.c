@@ -38,6 +38,7 @@
 #include "qobject/qjson.h"
 #include "qemu-version.h"
 #include "qemu/cutils.h"
+#include "qemu/rcu.h"
 #include "qemu/help_option.h"
 #include "qemu/hw-version.h"
 #include "qemu/uuid.h"
@@ -3731,6 +3732,18 @@ void qemu_init(int argc, char **argv)
 
     qemu_process_help_options();
     qemu_maybe_daemonize(pid_file);
+
+#ifdef CONFIG_LINUX
+    if (!QTAILQ_EMPTY(&plugin_list) &&
+        g_strcmp0(getenv("QEMU_SC_STABLE_PLUGIN_LAYOUT"), "1") == 0) {
+        /*
+         * The RCU worker's first allocator arena can race with dlopen() and
+         * displace executable plugin mappings hashed by SuperCache. Wait
+         * after any daemon fork, before loading plugins or creating backends.
+         */
+        rcu_wait_for_worker_startup();
+    }
+#endif
 
     /*
      * The trace backend must be initialized after daemonizing.

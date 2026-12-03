@@ -120,6 +120,9 @@ static inline void rcu_read_unlock(void)
 
 void synchronize_rcu(void);
 
+/* Wait until the current process's call_rcu thread has entered its routine. */
+void rcu_wait_for_worker_startup(void);
+
 /*
  * Reader thread registration.
  */
