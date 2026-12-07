@@ -55,6 +55,10 @@ struct CORTEXMState {
 	uint32_t ram_baseaddr[CORTEXM_MAX_RAMS];
 	uint32_t shram_baseaddr;
 
+    /* Range of the catch-all device (see cortexm_soc_realize). */
+    uint32_t io_baseaddr;
+    uint32_t io_size;
+
     Clock *sysclk;
     Clock *refclk;
 };
