@@ -221,6 +221,17 @@ void qemu_plugin_register_vcpu_exit_cb(qemu_plugin_id_t id,
 QEMU_PLUGIN_API
 void qemu_plugin_set_register(uint8_t *mem_buf, int reg);
 
+/**
+ * qemu_plugin_vcpu_exit_tb_now() - leave the current translation block at once
+ *
+ * Called from a vCPU callback (instruction or memory). It does not return to
+ * the callback: the rest of the translation block is not executed, and the
+ * vCPU goes on from its program counter. To continue somewhere else, write
+ * the program counter with qemu_plugin_set_register() first.
+ */
+QEMU_PLUGIN_API
+void qemu_plugin_vcpu_exit_tb_now(void);
+
 QEMU_PLUGIN_API
 int qemu_plugin_write_memory(unsigned long long addr, uint8_t *mem_buf, int len);
 

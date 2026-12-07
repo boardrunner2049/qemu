@@ -46,8 +46,13 @@ static void cortexm_soc_initfn(Object *obj)
         	                             OBJ_PROP_FLAG_READWRITE); // accessor is not needed for simple fields
 	}
 
-
-
+    /* By default the catch-all device lies under the whole address space. */
+    s->io_baseaddr = 0x00000000;
+    s->io_size = 0xFFFFFFFF;
+    object_property_add_uint32_ptr(obj, "io_baseaddr", &s->io_baseaddr,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "io_size", &s->io_size,
+                                   OBJ_PROP_FLAG_READWRITE);
 
     object_initialize_child(obj, "armv7m", &s->armv7m, TYPE_ARMV7M);
 
@@ -151,7 +156,9 @@ static void cortexm_soc_realize(DeviceState *dev_soc, Error **errp)
         return;
     }
 
-    create_unimplemented_device("generic_io",    0x00000000, 0xFFFFFFFF);
+    // create_unimplemented_device("generic_io",    0x00000000, 0xFFFFFFFF);
+    // specify generic_io base address and size instead of using all address space
+    create_unimplemented_device("generic_io", s->io_baseaddr, s->io_size);
 }
 
 static void cortexm_soc_class_init(ObjectClass *klass, const void *data)

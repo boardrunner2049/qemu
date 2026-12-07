@@ -40,6 +40,7 @@
 #include "qemu/plugin.h"
 #include "qemu/log.h"
 #include "tcg/tcg.h"
+#include "exec/cpu-common.h"
 #include "exec/gdbstub.h"
 #include "exec/target_page.h"
 #include "exec/translation-block.h"
@@ -765,6 +766,15 @@ void qemu_plugin_pulse_irq(int irq) {
 void qemu_plugin_set_register(uint8_t *mem_buf, int reg)
 {
     gdb_write_register(first_cpu, mem_buf, reg);
+}
+
+void qemu_plugin_vcpu_exit_tb_now(void)
+{
+    CPUState *cpu = current_cpu;
+
+    if (cpu) {
+        cpu_loop_exit(cpu);     /* back to the execution loop; does not return */
+    }
 }
 
 int qemu_plugin_write_memory(unsigned long long addr, uint8_t *mem_buf, int len)
