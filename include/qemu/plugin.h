@@ -96,6 +96,7 @@ struct qemu_plugin_inline_cb {
 struct qemu_plugin_conditional_cb {
     union qemu_plugin_cb_sig f;
     TCGHelperInfo *info;
+    enum qemu_plugin_cb_flags rw;
     void *userp;
     qemu_plugin_u64 entry;
     enum qemu_plugin_cond cond;
@@ -303,5 +304,7 @@ static inline void qemu_plugin_user_postfork(bool is_child)
 { }
 
 #endif /* !CONFIG_PLUGIN */
+
+bool qemu_plugin_take_tb_exit_request(void);
 
 #endif /* QEMU_PLUGIN_H */

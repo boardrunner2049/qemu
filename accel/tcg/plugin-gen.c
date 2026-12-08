@@ -188,13 +188,50 @@ static TCGv_i32 gen_cpu_index(void)
     return cpu_index;
 }
 
+/* A separate flag preserves the existing unconditional CFI callback contract. */
+static uint64_t plugin_callback_exit_request(uint32_t reset)
+{
+    bool requested = qemu_plugin_take_tb_exit_request();
+    return reset ? 0 : requested;
+}
+
+static TCGv_i64 gen_callback_request(bool reset)
+{
+    static TCGHelperInfo info = {
+        .flags = 0,
+        .typemask = dh_typemask(i64, 0) | dh_typemask(i32, 1),
+    };
+    TCGv_i64 requested = tcg_temp_ebb_new_i64();
+    tcg_gen_call1(plugin_callback_exit_request, &info, tcgv_i64_temp(requested),
+                  tcgv_i32_temp(tcg_constant_i32(reset)));
+    return requested;
+}
+
+static void gen_callback_requested_exit(TCGv_i64 before)
+{
+    TCGv_i64 requested = gen_callback_request(false);
+    TCGLabel *continue_instruction = gen_new_label();
+    tcg_gen_brcondi_i64(TCG_COND_EQ, requested, 0, continue_instruction);
+    tcg_gen_exit_tb(NULL, 0);
+    gen_set_label(continue_instruction);
+    tcg_temp_free_i64(before);
+    tcg_temp_free_i64(requested);
+}
+
 static void gen_udata_cb(struct qemu_plugin_regular_cb *cb)
 {
     TCGv_i32 cpu_index = gen_cpu_index();
+    TCGv_i64 before = NULL;
+    if (cb->rw & QEMU_PLUGIN_CB_RW_CFI_REQUEST) {
+        before = gen_callback_request(true);
+    }
     tcg_gen_call2(cb->f.vcpu_udata, cb->info, NULL,
                   tcgv_i32_temp(cpu_index),
                   tcgv_ptr_temp(tcg_constant_ptr(cb->userp)));
 
+    if (before) {
+        gen_callback_requested_exit(before);
+    }
     tcg_temp_free_i32(cpu_index);
 	//Take input from user if they plan to disturb CF
 	if (cb->rw & QEMU_PLUGIN_CB_RW_CFI) {
@@ -252,10 +289,20 @@ static void gen_udata_cond_cb(struct qemu_plugin_conditional_cb *cb)
     tcg_gen_ld_i64(val, ptr, 0);
     tcg_gen_brcondi_i64(cond, val, cb->imm, after_cb);
     TCGv_i32 cpu_index = gen_cpu_index();
+    TCGv_i64 before = NULL;
+    if (cb->rw & QEMU_PLUGIN_CB_RW_CFI_REQUEST) {
+        before = gen_callback_request(true);
+    }
     tcg_gen_call2(cb->f.vcpu_udata, cb->info, NULL,
                   tcgv_i32_temp(cpu_index),
                   tcgv_ptr_temp(tcg_constant_ptr(cb->userp)));
+    if (before) {
+        gen_callback_requested_exit(before);
+    }
     tcg_temp_free_i32(cpu_index);
+    if (cb->rw & QEMU_PLUGIN_CB_RW_CFI) {
+        tcg_gen_exit_tb(NULL, 0);
+    }
     gen_set_label(after_cb);
 
     tcg_temp_free_i64(val);

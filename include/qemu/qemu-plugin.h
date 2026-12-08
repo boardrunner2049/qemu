@@ -336,6 +336,8 @@ enum qemu_plugin_cb_flags {
     QEMU_PLUGIN_CB_R_REGS,
     QEMU_PLUGIN_CB_RW_REGS,
 	QEMU_PLUGIN_CB_RW_CFI = 4,
+    /* Exit the TB only when this callback explicitly requests it. */
+    QEMU_PLUGIN_CB_RW_CFI_REQUEST = 8,
 };
 
 enum qemu_plugin_mem_rw {
@@ -1077,6 +1079,22 @@ int qemu_plugin_read_register(struct qemu_plugin_register *handle,
                               GByteArray *buf);
 
 /**
+ * qemu_plugin_write_register() - write register for current vCPU
+ *
+ * @handle: a register handle returned by qemu_plugin_get_registers()
+ * @buf: target-byte-order bytes to write
+ * @len: exact width of the register in bytes
+ *
+ * The supplied width must match the register width.  This function is only
+ * available in a callback context that permits register access.
+ *
+ * Returns the size of the written register.  On failure returns -1.
+ */
+QEMU_PLUGIN_API
+int qemu_plugin_write_register(struct qemu_plugin_register *handle,
+                               const void *buf, size_t len);
+
+/**
  * qemu_plugin_scoreboard_new() - alloc a new scoreboard
  *
  * @element_size: size (in bytes) for one entry
@@ -1108,9 +1126,9 @@ void *qemu_plugin_scoreboard_find(struct qemu_plugin_scoreboard *score,
 
 /* Macros to define a qemu_plugin_u64 */
 #define qemu_plugin_scoreboard_u64(score) \
-    (qemu_plugin_u64) {score, 0}
+    (qemu_plugin_u64) {score, 0, NULL}
 #define qemu_plugin_scoreboard_u64_in_struct(score, type, member) \
-    (qemu_plugin_u64) {score, offsetof(type, member)}
+    (qemu_plugin_u64) {score, offsetof(type, member), NULL}
 
 /**
  * qemu_plugin_u64_add() - add a value to a qemu_plugin_u64 for a given vcpu
@@ -1150,5 +1168,8 @@ uint64_t qemu_plugin_u64_sum(qemu_plugin_u64 entry);
 /* FastDyn private extension level required by the constant-PC overlay. */
 QEMU_PLUGIN_API
 int qemu_plugin_fastdyn_const_pc_chain_version(void);
+
+/* Only in callbacks registered with QEMU_PLUGIN_CB_RW_CFI_REQUEST. */
+QEMU_PLUGIN_API void qemu_plugin_request_tb_exit(void);
 
 #endif /* QEMU_QEMU_PLUGIN_H */

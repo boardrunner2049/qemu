@@ -803,6 +803,24 @@ int qemu_plugin_read_register(struct qemu_plugin_register *reg, GByteArray *buf)
     return gdb_read_register(first_cpu, buf, GPOINTER_TO_INT(reg) - 1);
 }
 
+int qemu_plugin_write_register(struct qemu_plugin_register *reg,
+                               const void *buf, size_t len)
+{
+    g_autoptr(GByteArray) current = g_byte_array_new();
+    int gdb_reg = GPOINTER_TO_INT(reg) - 1;
+    int width;
+
+    if (!reg || !buf || len == 0) {
+        return -1;
+    }
+    width = gdb_read_register(first_cpu, current, gdb_reg);
+    if (width < 0 || (size_t)width != len) {
+        return -1;
+    }
+    width = gdb_write_register(first_cpu, (uint8_t *)buf, gdb_reg);
+    return width == (int)len ? width : -1;
+}
+
 struct qemu_plugin_scoreboard *qemu_plugin_scoreboard_new(size_t element_size)
 {
     return plugin_scoreboard_new(element_size);
@@ -860,4 +878,18 @@ void qemu_plugin_irqret_hook(int irq_num) {
 	if (irq_finish_cb) {
 			irq_finish_cb(irq_num);
 	}
+}
+
+static __thread bool plugin_tb_exit_requested;
+
+void qemu_plugin_request_tb_exit(void)
+{
+    plugin_tb_exit_requested = true;
+}
+
+bool qemu_plugin_take_tb_exit_request(void)
+{
+    bool requested = plugin_tb_exit_requested;
+    plugin_tb_exit_requested = false;
+    return requested;
 }
