@@ -69,12 +69,6 @@ struct QEMUTimerList {
     QemuMutex active_timers_lock;
     QEMUTimer *active_timers;
     QLIST_ENTRY(QEMUTimerList) list;
-#ifdef CONFIG_TCG_ICOUNT_AIO_DEADLINES
-    bool icount_aio_owner;
-#ifdef CONFIG_TCG_ICOUNT_AIO_SCAN
-    bool icount_precedes_main;
-#endif
-#endif
     QEMUTimerListNotifyCB *notify_cb;
     void *notify_opaque;
 
@@ -153,94 +147,6 @@ void qemu_clock_notify(QEMUClockType type)
         timerlist_notify(timer_list);
     }
 }
-
-#ifdef CONFIG_TCG_ICOUNT_AIO_DEADLINES
-void timerlist_set_icount_aio_owner(QEMUTimerList *timer_list)
-{
-#ifdef CONFIG_TCG_ICOUNT_AIO_SCAN
-    QEMUTimerList *main = main_loop_tlg.tl[QEMU_CLOCK_VIRTUAL];
-
-    /*
-     * The main list is the permanent tail, and new lists are added at the
-     * head. If this list immediately precedes main now, it still does when
-     * it becomes the head again. Pre-init lists cannot qualify.
-     */
-    timer_list->icount_precedes_main = main &&
-        QLIST_NEXT(timer_list, list) == main && !QLIST_NEXT(main, list);
-#endif
-    /* The monitor can create its AioContext before init_clocks(). */
-    assert(timer_list->clock == qemu_clock_ptr(QEMU_CLOCK_VIRTUAL));
-    timer_list->icount_aio_owner = true;
-}
-
-void qemu_clock_notify_icount_deadline(void)
-{
-    QEMUClock *clock = qemu_clock_ptr(QEMU_CLOCK_VIRTUAL);
-    QEMUTimerList *timer_list;
-
-    if (replay_mode != REPLAY_MODE_NONE) {
-        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
-        return;
-    }
-    QLIST_FOREACH(timer_list, &clock->timerlists, list) {
-        if (timer_list->icount_aio_owner) {
-            bool empty;
-
-            /*
-             * A new head inserted after this check wakes its owner through
-             * timerlist_rearm(). Notify nonempty lists outside the lock.
-             * Other owners may need a notification even with no timers.
-             */
-            WITH_QEMU_LOCK_GUARD(&timer_list->active_timers_lock) {
-                empty = !timer_list->active_timers;
-            }
-            if (empty) {
-                continue;
-            }
-        }
-        timerlist_notify(timer_list);
-    }
-}
-#endif
-
-#ifdef CONFIG_TCG_ICOUNT_AIO_SCAN
-bool qemu_clock_notify_icount_if_due(void)
-{
-    QEMUClock *clock = qemu_clock_ptr(QEMU_CLOCK_VIRTUAL);
-    QEMUTimerList *aio = QLIST_FIRST(&clock->timerlists);
-    QEMUTimerList *main = main_loop_tlg.tl[QEMU_CLOCK_VIRTUAL];
-    bool wake_aio;
-
-    if (!clock->enabled) {
-        return false;
-    }
-    if (replay_mode != REPLAY_MODE_NONE || !aio || !aio->icount_precedes_main) {
-        if (qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
-                                       QEMU_TIMER_ATTR_ALL) != 0) {
-            return false;
-        }
-        qemu_clock_notify_icount_deadline();
-        return true;
-    }
-
-    if (timerlist_expired(main)) {
-        /* A subsequent first insertion wakes the owner in timerlist_rearm. */
-        WITH_QEMU_LOCK_GUARD(&aio->active_timers_lock) {
-            wake_aio = !!aio->active_timers;
-        }
-    } else if (timerlist_expired(aio)) {
-        /* The due AIO timer already establishes the need for a wake. */
-        wake_aio = true;
-    } else {
-        return false;
-    }
-    if (wake_aio) {
-        timerlist_notify(aio);
-    }
-    timerlist_notify(main);
-    return true;
-}
-#endif
 
 /* Disabling the clock will wait for related timerlists to stop
  * executing qemu_run_timers.  Thus, this functions should not

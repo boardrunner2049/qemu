@@ -50,21 +50,6 @@ meson_options_help() {
   printf "%s\n" '  --enable-strict-rust-lints'
   printf "%s\n" '                           Enable stricter set of Rust warnings'
   printf "%s\n" '  --enable-strip           Strip targets on install'
-  printf "%s\n" '  --enable-tcg-arm-tb-state'
-  printf "%s\n" '                           per-vCPU ARM TB state getter selection for linked'
-  printf "%s\n" '                           scopt catalogs'
-  printf "%s\n" '  --enable-tcg-compact-firmware-index'
-  printf "%s\n" '                           store 32-bit TB offsets in the firmware PC index'
-  printf "%s\n" '                           on 64-bit hosts'
-  printf "%s\n" '  --enable-tcg-firmware-entry-bias'
-  printf "%s\n" '                           derive validated firmware TB entries from compact'
-  printf "%s\n" '                           slot offsets'
-  printf "%s\n" '  --enable-tcg-icount-aio-deadlines'
-  printf "%s\n" '                           skip empty AioContext virtual timer lists at TCG'
-  printf "%s\n" '                           icount deadlines'
-  printf "%s\n" '  --enable-tcg-icount-aio-scan'
-  printf "%s\n" '                           specialize icount deadline discovery for one'
-  printf "%s\n" '                           AioContext timer list'
   printf "%s\n" '  --enable-tcg-interpreter TCG with bytecode interpreter (slow)'
   printf "%s\n" '  --enable-trace-backends=CHOICES'
   printf "%s\n" '                           Set available tracing backends [log] (choices:'
@@ -92,9 +77,6 @@ meson_options_help() {
   printf "%s\n" '  --rtsig-map=VALUE        default value of QEMU_RTSIG_MAP [NULL]'
   printf "%s\n" '  --smbd=VALUE             Path to smbd for slirp networking'
   printf "%s\n" '  --sysconfdir=VALUE       Sysconf data directory [etc]'
-  printf "%s\n" '  --tcg-helper-spec-object=VALUE'
-  printf "%s\n" '                           external PIC x86-64 relocatable helper catalog'
-  printf "%s\n" '                           for arm-softmmu'
   printf "%s\n" '  --tls-priority=VALUE     Default TLS protocol/cipher priority string'
   printf "%s\n" '                           [NORMAL]'
   printf "%s\n" '  --with-coroutine=CHOICE  coroutine backend to use (choices:'
@@ -520,17 +502,6 @@ _meson_option_parse() {
     --sysconfdir=*) quote_sh "-Dsysconfdir=$2" ;;
     --enable-tcg) printf "%s" -Dtcg=enabled ;;
     --disable-tcg) printf "%s" -Dtcg=disabled ;;
-    --tcg-helper-spec-object=*) quote_sh "-Dtcg_helper_spec_object=$2" ;;
-    --enable-tcg-arm-tb-state) printf "%s" -Dtcg_arm_tb_state=true ;;
-    --disable-tcg-arm-tb-state) printf "%s" -Dtcg_arm_tb_state=false ;;
-    --enable-tcg-compact-firmware-index) printf "%s" -Dtcg_compact_firmware_index=true ;;
-    --disable-tcg-compact-firmware-index) printf "%s" -Dtcg_compact_firmware_index=false ;;
-    --enable-tcg-firmware-entry-bias) printf "%s" -Dtcg_firmware_entry_bias=true ;;
-    --disable-tcg-firmware-entry-bias) printf "%s" -Dtcg_firmware_entry_bias=false ;;
-    --enable-tcg-icount-aio-deadlines) printf "%s" -Dtcg_icount_aio_deadlines=true ;;
-    --disable-tcg-icount-aio-deadlines) printf "%s" -Dtcg_icount_aio_deadlines=false ;;
-    --enable-tcg-icount-aio-scan) printf "%s" -Dtcg_icount_aio_scan=true ;;
-    --disable-tcg-icount-aio-scan) printf "%s" -Dtcg_icount_aio_scan=false ;;
     --enable-tcg-interpreter) printf "%s" -Dtcg_interpreter=true ;;
     --disable-tcg-interpreter) printf "%s" -Dtcg_interpreter=false ;;
     --tls-priority=*) quote_sh "-Dtls_priority=$2" ;;

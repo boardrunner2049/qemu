@@ -23,8 +23,6 @@
  */
 
 #include "qemu/osdep.h"
-#include "tcg/helper-specialize.h"
-#include "exec/fw-direct-bl.h"
 
 /* Define to jump the ELF file used to communicate with GDB.  */
 #undef DEBUG_JIT
@@ -6141,15 +6139,12 @@ static void load_arg_ref(TCGContext *s, unsigned arg_slot, TCGReg ref_base,
     }
 }
 
-static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op, uint32_t ordinal)
+static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
 {
     const int nb_oargs = TCGOP_CALLO(op);
     const int nb_iargs = TCGOP_CALLI(op);
     const TCGLifeData arg_life = op->life;
     const TCGHelperInfo *info = tcg_call_info(op);
-    const TCGHelperSpecialization *variant =
-        tcg_pick_helper_specialization(op, s->gen_tb, ordinal);
-    const void *call_target = variant ? variant->target : tcg_call_func(op);
     TCGRegSet allocated_regs = s->reserved_regs;
     int i;
 
@@ -6221,9 +6216,9 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op, uint32_t ordinal)
     }
 
     if (unlikely(scc_in_tb)) {
-        scc_helper(info, call_target, variant ? variant->symbol : NULL);
+        scc_helper(info, tcg_call_func(op));
     }
-    tcg_out_call(s, call_target, info);
+    tcg_out_call(s, tcg_call_func(op), info);
 
     /* Assign output registers and emit moves if needed.  */
     switch (info->out_kind) {
@@ -6882,7 +6877,6 @@ static void tcg_out_st_helper_args(TCGContext *s, const TCGLabelQemuLdst *ldst,
 int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 {
     int i, num_insns;
-    uint32_t call_ordinal = 0;
     TCGOp *op;
 
     if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_OP)
@@ -7035,21 +7029,12 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             break;
         case INDEX_op_call:
             assert_carry_dead(s);
-            tcg_reg_alloc_call(s, op, call_ordinal++);
+            tcg_reg_alloc_call(s, op);
             break;
         case INDEX_op_exit_tb:
             tcg_out_exit_tb(s, op->args[0]);
             break;
         case INDEX_op_goto_tb:
-#if defined(__x86_64__) && !defined(CONFIG_TCG_INTERPRETER)
-            if (op->args[0] == 2) {
-                tcg_out_goto_tb(s, 0);
-                for (size_t byte = 0; byte < FW_BL_NOP_LEN; byte++) {
-                    tcg_out8(s, (uint8_t)FW_BL_RESET_NOP[byte]);
-                }
-                break;
-            }
-#endif
             tcg_out_goto_tb(s, op->args[0]);
             break;
         case INDEX_op_br:

@@ -31,7 +31,6 @@
 #ifdef CONFIG_TCG
 #include "exec/translation-block.h"
 #include "accel/tcg/cpu-ops.h"
-#include "tcg/helper-specialize.h"
 #endif /* CONFIG_TCG */
 #include "internals.h"
 #include "cpu-features.h"
@@ -2517,24 +2516,6 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
     if (arm_feature(env, ARM_FEATURE_EL3)) {
         set_feature(env, ARM_FEATURE_VBAR);
     }
-
-#ifdef CONFIG_TCG
-    /* A restored TB can already contain a call to a model-bound helper. */
-    if (tcg_enabled() &&
-        !tcg_check_arm_helper_model(object_get_typename(OBJECT(cpu)),
-                                    env->features,
-                                    offsetof(CPUARMState, features), errp)) {
-        return;
-    }
-#if defined(CONFIG_TCG_ARM_TB_STATE) && !defined(CONFIG_USER_ONLY)
-    if (tcg_enabled() &&
-        !tcg_configure_arm_tb_getter(cs, object_get_typename(OBJECT(cpu)),
-                                     env->features, offsetof(CPUARMState, features),
-                                     errp)) {
-        return;
-    }
-#endif
-#endif
 
 #ifndef CONFIG_USER_ONLY
     if (tcg_enabled() && cpu_isar_feature(aa64_rme, cpu)) {

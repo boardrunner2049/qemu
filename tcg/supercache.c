@@ -7,8 +7,6 @@
  */
 
 #include "qemu/osdep.h"
-#include "tcg/helper-specialize.h"
-#include "exec/fw-direct-bl.h"
 #include "qemu/error-report.h"
 #include "tcg/supercache.h"
 #include "tcg/sc-capture.h"
@@ -152,7 +150,6 @@ static struct {
     bool user_trusted;
     bool immutable_firmware;
     uint64_t record_checksum_checks;
-    bool sealed_skip_irq;
     bool exact_pc;
 } supercache = {
     .fd = -1,
@@ -182,22 +179,6 @@ static uint32_t record_checksum(const SupercacheRecord *record)
     return h ^ (h >> 32);
 }
 
-static bool fw_bl_valid_reset(uint64_t size, uint16_t off)
-{
-    return off != TB_JMP_OFFSET_INVALID && off + FW_BL_NOP_LEN <= size;
-}
-
-static bool fw_bl_marked(const void *code, uint64_t size, const uint16_t reset[2])
-{
-    for (int i = 0; i < 2; i++) {
-        if (fw_bl_valid_reset(size, reset[i]) &&
-            !memcmp((const uint8_t *)code + reset[i], FW_BL_RESET_NOP, FW_BL_NOP_LEN)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 /*
  * Include every executable mapping and its backing file timestamp.  This
  * covers QEMU, shared libraries, and loaded plugins, whose addresses may be
@@ -211,14 +192,6 @@ static uint64_t runtime_signature(void)
     struct stat st;
     uint64_t hash = SUPERCACHE_FNV_OFFSET;
 
-    if (tcg_helper_specialization_enabled()) {
-        const char tag[] = "tcg-helper-specialization-1";
-        hash = hash_bytes(hash, tag, sizeof(tag));
-    }
-    if (tcg_fw_bl_enabled()) {
-        const char tag[] = "public-direct-bl-1";
-        hash = hash_bytes(hash, tag, sizeof(tag));
-    }
     if (stat("/proc/self/exe", &st) == 0) {
         hash = hash_bytes(hash, &st.st_dev, sizeof(st.st_dev));
         hash = hash_bytes(hash, &st.st_ino, sizeof(st.st_ino));
@@ -396,7 +369,6 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
     const char *sealed = getenv("QEMU_SC_SEALED");
     const char *user_trusted = getenv("QEMU_SC_TRUSTED");
     const char *immutable = getenv("QEMU_SC_IMMUTABLE_FIRMWARE");
-    const char *sealed_skip_irq = getenv("QEMU_SC_SEALED_SKIP_IRQ");
 
     if (!path) {
         if (sealed && !strcmp(sealed, "icount")) {
@@ -424,16 +396,8 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
         error_report("QEMU_SC_SEALED must be 1 or icount when set");
         exit(EXIT_FAILURE);
     }
-    if (sealed_skip_irq && strcmp(sealed_skip_irq, "1")) {
-        error_report("QEMU_SC_SEALED_SKIP_IRQ must be exactly 1 when set");
-        exit(EXIT_FAILURE);
-    }
-    if (supercache.sealed_icount && (sealed_skip_irq || flat)) {
+    if (supercache.sealed_icount && flat) {
         error_report("sealed icount requires full TB entry and recovery metadata");
-        exit(EXIT_FAILURE);
-    }
-    if (sealed_skip_irq && !sealed) {
-        error_report("QEMU_SC_SEALED_SKIP_IRQ requires QEMU_SC_SEALED=1");
         exit(EXIT_FAILURE);
     }
     if (user_trusted && strcmp(user_trusted, "1")) {
@@ -447,7 +411,6 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
     }
     supercache.immutable_firmware = immutable != NULL;
     supercache.sealed = sealed != NULL;
-    supercache.sealed_skip_irq = sealed_skip_irq != NULL;
     supercache.exact_pc = supercache.sealed || getenv("QEMU_SCOPT_SEALED_RANGES");
     sc6_configure_from_env();
     sc7_configure_from_env();
@@ -484,9 +447,6 @@ uint64_t tcg_supercache_loaded_max_end(void)
 {
     return supercache.initialized ? supercache.loaded_max_end : 0;
 }
-
-/* The x86 emitter reads this only while generating native helper calls. */
-bool tcg_supercache_preserve_helper_pools;
 
 static void *map_cache(size_t size, uintptr_t address, Error **errp)
 {
@@ -1219,7 +1179,6 @@ static struct {
     Sc7MemberEntry *members;
     Sc7EdgeEntry *edges;
     bool *region_admitted;
-    bool *direct_bl_member;
     bool *member_prepared;
     /*
      * Trusted only: sc7_verify_poll_entries proved that the entry member's
@@ -1232,8 +1191,6 @@ static struct {
     uint32_t *source_index;
     uint32_t *source_region;
     GHashTable *trusted_tbs;
-    bool experiment_source_index;
-    bool experiment_linear_source_scan;
     bool experiment_trusted_set;
     bool experiment_no_tree;
     bool experiment_incoming_chain;
@@ -1247,13 +1204,6 @@ static struct {
      * same cache bytes with and without chains into region entries at +0.
      */
     bool experiment_no_trusted_to_trusted_chain;
-    /*
-     * Sealed lookups skip sc6_on_activate, as before sealed B3 support: no
-     * SPEC link arms and no variant is built, while GENERAL slots still
-     * chain through tb_add_jump but are not unlinked on TLB/MPU changes
-     * (sc6.live stays empty).  A/B attribution only; not a safe mode.
-     */
-    bool experiment_no_sealed_sc6;
     bool benchmark_window;
     uint64_t entries;
     uint64_t region_activations;
@@ -1429,31 +1379,6 @@ static G_NORETURN G_GNUC_PRINTF(1, 2) void sc7_die(const char *fmt, ...)
     exit(EXIT_FAILURE);
 }
 
-/* During directory loading the code arena is still a PROT_NONE reservation.
- * Read only the reset bytes inside the validated public record. */
-static bool sc7_public_has_direct_bl(const SupercacheRecord *record)
-{
-    uint8_t marker[FW_BL_NOP_LEN];
-
-    if (record->tc_offset > supercache.size ||
-        record->tc_size > supercache.size - record->tc_offset) {
-        sc7_die("public TB code outside the cache");
-    }
-    for (unsigned n = 0; n < 2; n++) {
-        uint16_t off = record->jmp_reset_offset[n];
-        if (fw_bl_valid_reset(record->tc_size, off)) {
-            if (!pread_full(supercache.fd, marker, sizeof(marker),
-                            SUPERCACHE_CODE_OFFSET + record->tc_offset + off)) {
-                sc7_die("cannot read public TB reset bytes");
-            }
-            if (!memcmp(marker, FW_BL_RESET_NOP, sizeof(marker))) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 /*
  * Load the v7 directory whose header is at file offset @dir_offset.  The
  * caller has validated the top-level feature bits.  @composed: an sc6
@@ -1524,7 +1449,6 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
                           h.n_members * sizeof(Sc7MemberEntry),
                           h.n_edges * sizeof(Sc7EdgeEntry));
     sc7.region_admitted = g_new0(bool, h.n_regions + 1);
-    sc7.direct_bl_member = g_new0(bool, h.n_regions + 1);
     sc7.region_poll_entry_ok = g_new0(bool, h.n_regions + 1);
     sc7.member_prepared = g_new0(bool, h.n_members + 1);
     sc7.private_tbs = g_new0(TranslationBlock *, h.n_members + 1);
@@ -1628,10 +1552,6 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
         private_code_start = MIN(private_code_start, m->tc_offset);
         private_code_end = MAX(private_code_end, code_end);
         sc7.source_index[i] = src;
-        if (tcg_fw_bl_enabled() && !sc7.direct_bl_member[m->region_index] &&
-            sc7_public_has_direct_bl(&supercache.entries[src].record)) {
-            sc7.direct_bl_member[m->region_index] = true;
-        }
         if (!sc7_region_aliases(trusted, r) || i == r->first_member) {
             occupied[next_occupied++] =
                 (Sc7Span) { m->tb_offset, descriptor_end };
@@ -1736,20 +1656,17 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
     /* Index immutable record identities. Safe regions still check all live
      * dependencies on admission and clear admission on invalidation. Keep
      * the first directory match, just as the linear lookup does. */
-    if (!sc7.experiment_linear_source_scan) {
-        sc7.experiment_source_index = true;
-        sc7.source_region = g_new(uint32_t, supercache.entry_count + 1);
-        for (uint32_t i = 0; i <= supercache.entry_count; i++) {
-            sc7.source_region[i] = UINT32_MAX;
-        }
-        for (uint32_t ri = 0; ri < h.n_regions; ri++) {
-            const Sc7RegionEntry *region = &sc7.regions[ri];
-            uint32_t source =
-                sc7.source_index[region->first_member + region->entry_member];
+    sc7.source_region = g_new(uint32_t, supercache.entry_count + 1);
+    for (uint32_t i = 0; i <= supercache.entry_count; i++) {
+        sc7.source_region[i] = UINT32_MAX;
+    }
+    for (uint32_t ri = 0; ri < h.n_regions; ri++) {
+        const Sc7RegionEntry *region = &sc7.regions[ri];
+        uint32_t source =
+            sc7.source_index[region->first_member + region->entry_member];
 
-            if (sc7.source_region[source] == UINT32_MAX) {
-                sc7.source_region[source] = ri;
-            }
+        if (sc7.source_region[source] == UINT32_MAX) {
+            sc7.source_region[source] = ri;
         }
     }
     /* Trusted membership is queried from the generic chaining path.  A
@@ -2021,7 +1938,7 @@ static void sc7_verify_hashes(void)
  * QEMU_SC_V7_STATS counter semantics; bump when a counter changes meaning.
  * 4: trusted_residual_slots_skipped, the SC7_MEMBER_SKIP_SLOT bits on valid
  *    record slots of the member descriptors built while arming (0 under
- *    no-trusted-exit-chain and QEMU_SC_SEALED_SKIP_IRQ, and without a
+ *    no-trusted-exit-chain, and without a
  *    trusted directory).  Trusted->trusted chains enter the destination
  *    region at +0: chain_allowed_trusted_to_trusted,
  *    chain_installs_trusted_to_trusted, chain_installs_trusted_self, the
@@ -2143,8 +2060,8 @@ static void sc7_write_stats(void)
         "\"disable_chaining\": %s, \"no_regions\": %s, "
         "\"no_trusted_exit_chain\": %s, "
         "\"no_trusted_to_trusted_chain\": %s, \"no_sealed_sc6\": %s},\n",
-        sc7.experiment_source_index ? "true" : "false",
-        sc7.experiment_linear_source_scan ? "true" : "false",
+        sc7.loaded ? "true" : "false",
+        "false",
         sc7.experiment_trusted_set ? "true" : "false",
         sc7.experiment_no_tree ? "true" : "false",
         sc7.experiment_incoming_chain ? "true" : "false",
@@ -2152,7 +2069,7 @@ static void sc7_write_stats(void)
         sc7.experiment_no_regions ? "true" : "false",
         sc7.experiment_no_trusted_exit_chain ? "true" : "false",
         sc7.experiment_no_trusted_to_trusted_chain ? "true" : "false",
-        sc7.experiment_no_sealed_sc6 ? "true" : "false");
+        "false");
     g_string_append_printf(j, "  \"file_version\": %" PRIu32 ",\n",
                            supercache.loaded_header.version);
     g_string_append(j, "  \"artifact_id8\": \"");
@@ -2247,9 +2164,7 @@ static void sc7_configure_from_env(void)
 
         for (char **token = tokens; *token; token++) {
             if (!strcmp(*token, "source-index")) {
-                sc7.experiment_source_index = true;
-            } else if (!strcmp(*token, "linear-source-scan")) {
-                sc7.experiment_linear_source_scan = true;
+                continue; /* Always indexed. */
             } else if (!strcmp(*token, "trusted-set")) {
                 sc7.experiment_trusted_set = true;
             } else if (!strcmp(*token, "no-tree")) {
@@ -2264,8 +2179,6 @@ static void sc7_configure_from_env(void)
                 sc7.experiment_no_trusted_exit_chain = true;
             } else if (!strcmp(*token, "no-trusted-to-trusted-chain")) {
                 sc7.experiment_no_trusted_to_trusted_chain = true;
-            } else if (!strcmp(*token, "no-sealed-sc6")) {
-                sc7.experiment_no_sealed_sc6 = true;
             } else {
                 error_report("QEMU_SC_V7_EXPERIMENT: unknown token '%s'", *token);
                 exit(EXIT_FAILURE);
@@ -2818,11 +2731,6 @@ static void sc6_try_arm(CPUState *cpu, uint32_t li)
     if (l->armed || l->disarmed_epoch || !R || !G) {
         return;
     }
-    if (tcg_fw_bl_enabled() &&
-        (fw_bl_marked(R->tc.ptr, R->tc.size, R->jmp_reset_offset) ||
-         fw_bl_marked(G->tc.ptr, G->tc.size, G->jmp_reset_offset))) {
-        return;
-    }
     why = sc6_arm_conditions(cpu, R, G, s->e.target_vaddr);
     if (why != SC6_REFUSE__COUNT) {
         sc6.st.refused[why]++;
@@ -2985,7 +2893,6 @@ void tcg_supercache_mapping_changed(CPUState *cpu)
 {
     uint32_t cleared;
 
-    tcg_fw_bl_mapping_changed(cpu);
     if (unlikely(sc7.loaded)) {
         sc7_mapping_changed(cpu);
     }
@@ -3020,7 +2927,6 @@ static void sc6_disarm_all_work(CPUState *cpu, run_on_cpu_data data)
  */
 void tcg_supercache_v6_one_insn_per_tb(void)
 {
-    tcg_fw_bl_debug_changed(first_cpu);
     sc6.st.forbid_requests++;
     sc6_forbid(SC6_FORBID_ONE_INSN);
     if (supercache.initialized && sc6.loaded && first_cpu) {
@@ -3087,11 +2993,10 @@ static void sc6_write_stats(void)
     g_string_append_printf(j, "  \"schema\": \"qemu-sc-v6-stats@1\",\n");
     g_string_append_printf(j, "  \"loaded\": %s,\n",
                            sc6.loaded ? "true" : "false");
-    /* Sealed lookups activate sc6 unless QEMU_SC_V7_EXPERIMENT=no-sealed-sc6. */
     g_string_append_printf(j, "  \"sealed\": %s,\n"
                            "  \"sealed_activation\": %s,\n",
                            supercache.sealed ? "true" : "false",
-                           supercache.sealed && !sc7.experiment_no_sealed_sc6 ?
+                           supercache.sealed ?
                            "true" : "false");
     g_string_append_printf(j, "  \"file_version\": %" PRIu32 ",\n",
                            supercache.loaded_header.version);
@@ -3239,25 +3144,8 @@ int tcg_supercache_alloc_code_buffer(size_t size, void **buffer,
         supercache.header.tb_size = sizeof(TranslationBlock);
     }
 
-    /*
-     * A nearby arena can reduce next-TB lookup cost. Preserve the captured
-     * pool-call encoding used by offline chaining at this placement. Reuse
-     * always honors the exact address already recorded in the cache.
-     */
-    uintptr_t near_address = QEMU_ALIGN_DOWN((uintptr_t)map_cache + 256 * MiB,
-                                             2 * MiB);
-    if (!reuse && g_strcmp0(getenv("QEMU_SC_NEAR_HELPERS"), "1") == 0) {
-        Error *local_err = NULL;
-
-        supercache.buffer = map_cache(size, near_address, &local_err);
-        error_free(local_err);
-    }
-    if (!supercache.buffer) {
-        supercache.buffer = map_cache(size,
-            reuse ? supercache.header.code_address : 0, errp);
-    }
-    tcg_supercache_preserve_helper_pools =
-        supercache.buffer == (void *)near_address;
+    supercache.buffer = map_cache(size,
+        reuse ? supercache.header.code_address : 0, errp);
     if (!supercache.buffer) {
         return -1;
     }
@@ -3642,8 +3530,7 @@ static TranslationBlock *sc7_build_trusted_entry(Sc7RegionEntry *region)
     TranslationBlock *tb = sc7_member_tb(entry);
     uint64_t code_end = last->tc_offset + last->tc_size;
     bool member_descriptors = region->flags & SC7_REGION_MEMBER_DESCRIPTORS;
-    bool arm = member_descriptors && !sc7.experiment_no_trusted_exit_chain &&
-               !supercache.sealed_skip_irq;
+    bool arm = member_descriptors && !sc7.experiment_no_trusted_exit_chain;
     unsigned armed;
     unsigned skipped = 0;
 
@@ -3712,8 +3599,8 @@ static TranslationBlock *sc7_build_trusted_entry(Sc7RegionEntry *region)
 
 static TranslationBlock *sc7_try_region(CPUState *cpu, uint32_t source)
 {
-    uint32_t region_begin = 0;
-    uint32_t region_end = sc7.header.n_regions;
+    uint32_t ri;
+    Sc7RegionEntry *region;
 
     if (!sc7.loaded || scp_active || cpu->singlestep_enabled ||
         !QTAILQ_EMPTY(&cpu->breakpoints) || !QTAILQ_EMPTY(&cpu->watchpoints)) {
@@ -3725,89 +3612,71 @@ static TranslationBlock *sc7_try_region(CPUState *cpu, uint32_t source)
     if (sc7.experiment_no_regions) {
         return NULL;
     }
-    if (sc7.source_region) {
-        uint32_t region = source < supercache.entry_count ?
-                          sc7.source_region[source] : UINT32_MAX;
-
-        if (region == UINT32_MAX) {
-            return NULL;
-        }
-        region_begin = region;
-        region_end = region + 1;
+    ri = source < supercache.entry_count ? sc7.source_region[source] : UINT32_MAX;
+    if (ri == UINT32_MAX) {
+        return NULL;
     }
-    for (uint32_t ri = region_begin; ri < region_end; ri++) {
-        Sc7RegionEntry *region = &sc7.regions[ri];
+    region = &sc7.regions[ri];
+    if (sc7.stats_path) {
+        sc7.region_comparisons++;
+    }
+    if (sc7.trusted) {
+        TranslationBlock *entry;
 
-        if (sc7.stats_path) {
-            sc7.region_comparisons++;
-        }
-        if (!sc7.source_region &&
-            sc7_source_index(region->source_tb_offset) != source) {
-            continue;
-        }
-        /* Internal private edges bypass the public slot retirement hook. */
-        if (sc7.direct_bl_member[ri]) {
+        if (icount_enabled()) {
             return NULL;
         }
-        if (sc7.trusted) {
-            TranslationBlock *entry;
-
-            if (icount_enabled()) {
-                return NULL;
-            }
-            entry = sc7_build_trusted_entry(region);
-            sc7.entries++;
-            sc7.internal_edges += region->n_edges;
-            if (sc7.benchmark_window) {
-                sc7.benchmark_region_entries++;
-            }
-            return entry;
-        }
-        if (!sc7.region_admitted[ri]) {
-            for (uint32_t n = 0; n < region->n_members; n++) {
-                uint32_t mi = region->first_member + n;
-                SupercacheEntry *dep =
-                    &supercache.entries[sc7.source_index[mi]];
-                SupercacheRecord *r = &dep->record;
-
-                if (dep->invalid) {
-                    sc7.dependency_refusals++;
-                    return NULL;
-                }
-                if (!guest_code_matches(r)) {
-                    sc7.dependency_refusals++;
-                    return NULL;
-                }
-            }
-            sc7.region_admitted[ri] = true;
-        }
-        for (uint32_t n = 0; n < region->n_members; n++) {
-            uint32_t mi = region->first_member + n;
-
-            sc7_prepare_member(cpu, mi);
-        }
-        uint32_t entry = region->first_member + region->entry_member;
-
-        if (!sc7.private_tbs[entry]) {
-            Sc7MemberEntry *first = &sc7.members[region->first_member];
-            Sc7MemberEntry *last =
-                &sc7.members[region->first_member + region->n_members - 1];
-            TranslationBlock *entry_tb = sc7_member_tb(entry);
-            uint64_t code_end = last->tc_offset + last->tc_size;
-
-            entry_tb->tc.ptr = (uint8_t *)supercache.buffer + first->tc_offset;
-            entry_tb->tc.size = code_end - first->tc_offset;
-            flush_idcache_range((uintptr_t)entry_tb->tc.ptr,
-                                (uintptr_t)entry_tb->tc.ptr,
-                                entry_tb->tc.size);
-            sc7_register_entry(entry);
-            sc7.region_activations++;
-        }
+        entry = sc7_build_trusted_entry(region);
         sc7.entries++;
         sc7.internal_edges += region->n_edges;
-        return sc7.private_tbs[entry];
+        if (sc7.benchmark_window) {
+            sc7.benchmark_region_entries++;
+        }
+        return entry;
     }
-    return NULL;
+    if (!sc7.region_admitted[ri]) {
+        for (uint32_t n = 0; n < region->n_members; n++) {
+            uint32_t mi = region->first_member + n;
+            SupercacheEntry *dep =
+                &supercache.entries[sc7.source_index[mi]];
+            SupercacheRecord *r = &dep->record;
+
+            if (dep->invalid) {
+                sc7.dependency_refusals++;
+                return NULL;
+            }
+            if (!guest_code_matches(r)) {
+                sc7.dependency_refusals++;
+                return NULL;
+            }
+        }
+        sc7.region_admitted[ri] = true;
+    }
+    for (uint32_t n = 0; n < region->n_members; n++) {
+        uint32_t mi = region->first_member + n;
+
+        sc7_prepare_member(cpu, mi);
+    }
+    uint32_t entry = region->first_member + region->entry_member;
+
+    if (!sc7.private_tbs[entry]) {
+        Sc7MemberEntry *first = &sc7.members[region->first_member];
+        Sc7MemberEntry *last =
+            &sc7.members[region->first_member + region->n_members - 1];
+        TranslationBlock *entry_tb = sc7_member_tb(entry);
+        uint64_t code_end = last->tc_offset + last->tc_size;
+
+        entry_tb->tc.ptr = (uint8_t *)supercache.buffer + first->tc_offset;
+        entry_tb->tc.size = code_end - first->tc_offset;
+        flush_idcache_range((uintptr_t)entry_tb->tc.ptr,
+                            (uintptr_t)entry_tb->tc.ptr,
+                            entry_tb->tc.size);
+        sc7_register_entry(entry);
+        sc7.region_activations++;
+    }
+    sc7.entries++;
+    sc7.internal_edges += region->n_edges;
+    return sc7.private_tbs[entry];
 }
 
 static bool sc7_any_live(void)
@@ -4137,16 +4006,6 @@ static void write_restore_stats(void)
     write_restore_counts(f, &restore_all);
     fputs(",\"benchmark\":", f);
     write_restore_counts(f, &restore_benchmark);
-    if (tcg_fw_bl_enabled()) {
-        unsigned excluded = 0;
-        if (sc7.direct_bl_member) {
-            for (uint32_t i = 0; i < sc7.header.n_regions; i++) {
-                excluded += sc7.direct_bl_member[i];
-            }
-        }
-        fprintf(f, ",\"direct_bl_links_installed\":%" PRIu64
-                ",\"direct_bl_regions_excluded\":%u", tcg_fw_bl_install_count(), excluded);
-    }
     fputs("}\n", f);
     fclose(f);
 }
@@ -4426,18 +4285,7 @@ static TranslationBlock *lookup_entry(CPUState *cpu, TCGTBCPUState state,
                          " has no verified body boundary", r->pc);
             exit(EXIT_FAILURE);
         }
-        if (supercache.sealed_skip_irq) {
-            /* Keep the native entry address aligned for incoming chains.
-             * Encode the 11-byte poll as two architectural NOPs rather than
-             * eleven one-byte NOPs, which add excessive decode work. */
-            static const uint8_t nop11[] = {
-                0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x66, 0x90,
-            };
 
-            qemu_thread_jit_write();
-            memcpy(code, nop11, sizeof(nop11));
-        }
     }
     tb->tc.ptr = (uint8_t *)supercache.buffer + r->tc_offset + trusted_body;
     tb->tc.size = r->tc_size - trusted_body;
@@ -4521,8 +4369,7 @@ publish_guest_key:
      * every guarded and variant slot on TLB/MPU changes.  Without this,
      * GENERAL slots chained by the ordinary loop would survive a flush.
      */
-    if (unlikely(sc6.loaded) &&
-        !(supercache.sealed && sc7.experiment_no_sealed_sc6)) {
+    if (unlikely(sc6.loaded)) {
         uint32_t index = entry - supercache.entries;
 
         if (index < sc6.n_entries && sc6.role[index]) {
@@ -4747,7 +4594,7 @@ static uint32_t sc7_trusted_region_index(const TranslationBlock *tb)
  * (tcg_gen_exit_tb), so its offsets are valid.  A trusted descriptor has
  * valid offsets only for armed residual slots of a member descriptor
  * (sc7_init_trusted_descriptor): the legacy shared descriptor, internal
- * slots, the no-trusted-exit-chain arm and QEMU_SC_SEALED_SKIP_IRQ leave
+ * slots and the no-trusted-exit-chain arm leave
  * them invalid.
  */
 static inline bool sc7_exit_slot_armed(const TranslationBlock *tb, int tb_exit)
@@ -4902,13 +4749,9 @@ uintptr_t tcg_supercache_chain_target(const TranslationBlock *from,
          * IRQ/exit-request poll still runs.  A trusted region entry's
          * tc.ptr skips its poll (+15), so a trusted destination is entered
          * at +0 instead (sc7_trusted_entry_target) and keeps its poll.
-         * Under QEMU_SC_SEALED_SKIP_IRQ public polls are gone too and no
-         * slot is armed, so no trusted source chains at all.  The
-         * membership test relies on the exact descriptor set.
          */
         g_assert(sc7.trusted_tbs);
-        if (supercache.sealed_skip_irq ||
-            sc7.experiment_no_trusted_exit_chain) {
+        if (sc7.experiment_no_trusted_exit_chain) {
             target = 0;
         } else if (to_trusted) {
             target = sc7_trusted_entry_target(to);

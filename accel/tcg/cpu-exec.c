@@ -18,7 +18,6 @@
  */
 
 #include "qemu/osdep.h"
-#include "exec/fw-direct-bl.h"
 #include "qemu/cutils.h"
 #include "qemu/qemu-print.h"
 #include "qapi/error.h"
@@ -35,7 +34,6 @@
 #include "exec/translation-block.h"
 #include "tcg/tcg.h"
 #include "tcg/supercache.h"
-#include "tcg/helper-specialize.h"
 #include "accel/tcg/sc-profile.h"
 #include "qemu/atomic.h"
 #include "qemu/rcu.h"
@@ -45,13 +43,10 @@
 #include "exec/replay-core.h"
 #include "system/tcg.h"
 #ifndef CONFIG_USER_ONLY
-#include "accel/tcg/iommu.h"
 #include "system/address-spaces.h"
 #include "exec/tb-flush.h"
 #include "qemu/units.h"
 #include "system/memory.h"
-#include "hw/boards.h"
-#include "qemu/notify.h"
 #endif
 #include "exec/helper-proto-common.h"
 #include "tb-jmp-cache.h"
@@ -59,210 +54,6 @@
 #include "tb-context.h"
 #include "tb-internal.h"
 #include "internal-common.h"
-
-#ifndef CONFIG_USER_ONLY
-/* Cortex-M4 has a PMSA identity map. Its MPU and the board's FlatView can
- * still change fetch permissions or backing. Each link is valid only until
- * a TLB/mapping event. Restrict the experiment to a single vCPU so a local
- * flush retires every reader of the patched code. */
-static struct {
-    CPUState *cpu;
-    GHashTable *slots;
-    uint64_t installs;
-    bool map_known;
-    bool mapped;
-    uint64_t base, span;
-    ram_addr_t ram;
-} fw_bl;
-
-bool tcg_fw_bl_enabled(void)
-{
-    static gsize mode;
-    if (g_once_init_enter(&mode)) {
-        const char *option = g_getenv("QEMU_TB_DIRECT_BL");
-        g_once_init_leave(&mode, option && !strcmp(option, "on") ? 2 : 1);
-    }
-    return mode == 2;
-}
-
-typedef struct {
-    uint64_t base, end;
-    ram_addr_t ram;
-    const MemoryRegion *mr;
-    bool aliases;
-} FirmwareBLMap;
-
-static bool fw_bl_find_range(Int128 start128, Int128 len128,
-                             const MemoryRegion *mr, hwaddr off, void *opaque)
-{
-    FirmwareBLMap *map = opaque;
-    uint64_t start = int128_getlo(start128), len = int128_getlo(len128);
-
-    if (!int128_gethi(start128) && !int128_gethi(len128) && start <= map->base &&
-        map->end - start < len && memory_region_is_rom((MemoryRegion *)mr)) {
-        map->mr = mr;
-        map->ram = memory_region_get_ram_addr((MemoryRegion *)mr) + off + map->base - start;
-    }
-    return false;
-}
-
-static bool fw_bl_check_alias(Int128 start128, Int128 len128,
-                              const MemoryRegion *mr, hwaddr off, void *opaque)
-{
-    FirmwareBLMap *map = opaque;
-    uint64_t start = int128_getlo(start128), len = int128_getlo(len128);
-    ram_addr_t first;
-
-    if (memory_region_get_iommu((MemoryRegion *)mr)) {
-        map->aliases = true;
-        return true;
-    }
-    if (mr->ram_block != map->mr->ram_block) {
-        return false;
-    }
-    first = memory_region_get_ram_addr((MemoryRegion *)mr) + off;
-    if (int128_gethi(start128) || int128_gethi(len128) ||
-        (first <= map->ram + map->end - map->base && map->ram - MIN(map->ram, first) < len &&
-         start - first != map->base - map->ram)) {
-        map->aliases = true;
-        return true;
-    }
-    return false;
-}
-
-static bool fw_bl_rom(CPUState *cpu)
-{
-    if (!cpu || first_cpu != cpu || CPU_NEXT(cpu) ||
-        strcmp(object_get_typename(OBJECT(cpu)), "cortex-m4-arm-cpu") ||
-        !cpu->tb_jmp_cache || !cpu->tb_jmp_cache->fw_span ||
-        MACHINE(qdev_get_machine())->smp.max_cpus != 1) {
-        return false;
-    }
-    if (!fw_bl.map_known) {
-        CPUJumpCache *jc = cpu->tb_jmp_cache;
-        FirmwareBLMap map = { .base = jc->fw_base, .end = jc->fw_base + jc->fw_span - 1 };
-        WITH_RCU_READ_LOCK_GUARD() {
-            FlatView *view = tcg_cpu_dispatch_flatview(cpu, 0);
-            if (view) {
-                flatview_for_each_range(view, fw_bl_find_range, &map);
-                if (map.mr) {
-                    flatview_for_each_range(view, fw_bl_check_alias, &map);
-                }
-            }
-        }
-        fw_bl.cpu = cpu;
-        fw_bl.base = jc->fw_base;
-        fw_bl.span = jc->fw_span;
-        fw_bl.ram = map.ram;
-        fw_bl.mapped = map.mr && !map.aliases;
-        fw_bl.map_known = true;
-    }
-    return fw_bl.mapped;
-}
-
-bool tcg_fw_bl_translation(CPUState *cpu, uint64_t from, uint64_t to)
-{
-    return tcg_fw_bl_enabled() && fw_bl_rom(cpu) &&
-           from - fw_bl.base < fw_bl.span && to - fw_bl.base < fw_bl.span;
-}
-
-void tcg_fw_bl_mapping_changed(CPUState *cpu)
-{
-    if (!cpu || cpu != fw_bl.cpu) {
-        return;
-    }
-    fw_bl.map_known = false;
-    if (fw_bl.slots && g_hash_table_size(fw_bl.slots)) {
-        GHashTableIter it;
-        gpointer key;
-        qemu_thread_jit_write();
-        g_hash_table_iter_init(&it, fw_bl.slots);
-        while (g_hash_table_iter_next(&it, &key, NULL)) {
-            uintptr_t tagged = (uintptr_t)key;
-            TranslationBlock *r = (TranslationBlock *)(tagged & ~(uintptr_t)1);
-            unsigned n = tagged & 1;
-            uintptr_t dest = qatomic_read(&r->jmp_dest[n]);
-            if (!(tb_cflags(r) & CF_INVALID) && dest && !(dest & 1)) {
-                tb_unlink_jump(r, n);
-            }
-            g_hash_table_iter_remove(&it);
-        }
-        qemu_thread_jit_execute();
-    }
-}
-
-void tcg_fw_bl_discard(void)
-{
-    /* Retire live slots before the full flush can reuse their arena. */
-    tcg_fw_bl_mapping_changed(fw_bl.cpu);
-}
-
-static void fw_bl_debug_work(CPUState *cpu, run_on_cpu_data unused)
-{
-    tcg_fw_bl_mapping_changed(cpu);
-}
-
-void tcg_fw_bl_debug_changed(CPUState *cpu)
-{
-    if (tcg_fw_bl_enabled() && cpu && cpu->created) {
-        if (qemu_cpu_is_self(cpu) || cpu_in_exclusive_context(cpu)) {
-            tcg_fw_bl_mapping_changed(cpu);
-        } else {
-            async_safe_run_on_cpu(cpu, fw_bl_debug_work, RUN_ON_CPU_NULL);
-        }
-    }
-}
-
-static void fw_bl_breakpoint_changed(Notifier *notifier, void *data)
-{
-    tcg_fw_bl_debug_changed(data);
-}
-static Notifier fw_bl_breakpoint_notifier = { .notify = fw_bl_breakpoint_changed };
-
-static bool fw_bl_install(CPUState *cpu, TranslationBlock *src, TranslationBlock *dst,
-                          unsigned slot, uint64_t pc, bool *track)
-{
-    ram_addr_t r = tb_page_addr0(src), c = tb_page_addr0(dst);
-    uint16_t off = src->jmp_reset_offset[slot];
-    if (!tcg_fw_bl_enabled() || off == TB_JMP_OFFSET_INVALID ||
-        off + FW_BL_NOP_LEN > src->tc.size ||
-        memcmp((const uint8_t *)src->tc.ptr + off, FW_BL_RESET_NOP, FW_BL_NOP_LEN)) {
-        return true;  /* Ordinary links keep their existing policy. */
-    }
-    /* Fail closed on remap or aliasing, even if two VAs now map to the
-     * same physical page. Old translated records can outlive a TLB flush. */
-    if (!fw_bl_rom(cpu)) {
-        return false;
-    }
-    if (r - fw_bl.ram >= fw_bl.span || c - fw_bl.ram >= fw_bl.span ||
-        pc != fw_bl.base + (c - fw_bl.ram) ||
-        (!(tb_cflags(src) & CF_PCREL) &&
-         (src->pc != fw_bl.base + (r - fw_bl.ram) || dst->pc != pc)) ||
-        tb_page_addr1(src) != -1 || tb_page_addr1(dst) != -1 ||
-        tb_cflags(src) != tb_cflags(dst) ||
-        src->flags != dst->flags || src->cs_base != dst->cs_base ||
-        !QTAILQ_EMPTY(&cpu->breakpoints) || cpu->singlestep_enabled ||
-        qatomic_read(&one_insn_per_tb) || qemu_loglevel_mask(CPU_LOG_TB_NOCHAIN)) {
-        return false;
-    }
-    *track = true;
-    return true;
-}
-
-static void fw_bl_record(TranslationBlock *src, unsigned slot)
-{
-    if (!fw_bl.slots) {
-        fw_bl.slots = g_hash_table_new(g_direct_hash, g_direct_equal);
-    }
-    g_hash_table_add(fw_bl.slots, (void *)((uintptr_t)src | slot));
-    fw_bl.installs++;
-}
-
-uint64_t tcg_fw_bl_install_count(void)
-{
-    return fw_bl.installs;
-}
-#endif
 
 /* -icount align implementation. */
 
@@ -436,95 +227,19 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
     return tb;
 }
 
-#if defined(CONFIG_TCG_FIRMWARE_ENTRY_BIAS) && !defined(CONFIG_USER_ONLY)
-#define TB_FW_DERIVE_ENTRY 1
-#else
-#define TB_FW_DERIVE_ENTRY 0
-#endif
-
-#if TB_FW_DERIVE_ENTRY
-static inline TranslationBlock *tb_small_lookup(CPUJumpCache *jc, uint32_t hash,
-                                              TCGTBCPUState s)
-{
-    TranslationBlock *tb = qatomic_read(&jc->array[hash].tb);
-
-    if (tb && jc->array[hash].pc == s.pc && tb->cs_base == s.cs_base &&
-        tb->flags == s.flags && tb_cflags(tb) == s.cflags) {
-        return tb;
-    }
-    return NULL;
-}
-#endif
-
 #ifndef CONFIG_USER_ONLY
-static inline TBFirmwareSlot tb_fw_encode(TranslationBlock *tb)
-{
-#ifdef CONFIG_TCG_COMPACT_FIRMWARE_INDEX
-    uintptr_t offset = (uintptr_t)tb - tcg_firmware_slot_bias;
-
-    /* Foreign or distant TBs use ordinary lookup on their next visit. */
-    return offset <= UINT32_MAX ? offset : 0;
-#else
-    return tb;
-#endif
-}
-
-/* Only a nonzero slot may be dereferenced. */
-static inline TranslationBlock *tb_fw_decode(TBFirmwareSlot slot)
-{
-#ifdef CONFIG_TCG_COMPACT_FIRMWARE_INDEX
-    return (TranslationBlock *)(tcg_firmware_slot_bias + slot);
-#else
-    return slot;
-#endif
-}
-
 /* Publish the slot before recording that this leaf needs invalidation. */
 static void tb_fw_store(CPUJumpCache *jc, vaddr pc, TranslationBlock *tb)
 {
     size_t index = (pc - jc->fw_base) >> 1;
 
-#if TB_FW_DERIVE_ENTRY
-    TBFirmwareSlot slot = tb_fw_encode(tb);
-
-    if ((uintptr_t)tb->tc.ptr != tcg_firmware_entry_bias + slot) {
-        slot = 0;
-    }
-    if (!slot) {
-        uint32_t hash = tb_jmp_cache_hash_func(pc);
-
-        /* Private entries and distant TBs retain their actual host pointer.
-         * The normal invalidation paths retire this existing jump-cache slot. */
-        jc->array[hash].pc = pc;
-        qatomic_set(&jc->array[hash].tb, tb);
-    }
-    qatomic_set(&jc->fw_slots[index], slot);
-#else
-    qatomic_set(&jc->fw_slots[index], tb_fw_encode(tb));
-#endif
+    qatomic_set(&jc->fw_slots[index], tb);
     qatomic_store_release(&jc->fw_populated[index / TB_FW_PAGE_SLOTS], true);
 }
-
-#if TB_FW_DERIVE_ENTRY
-static __attribute__((noinline)) TranslationBlock *
-tb_fw_miss(CPUState *cpu, CPUJumpCache *jc, TCGTBCPUState s)
-{
-    uint32_t hash = tb_jmp_cache_hash_func(s.pc);
-    TranslationBlock *tb = tb_small_lookup(jc, hash, s);
-
-    if (!tb) {
-        tb = tb_htable_lookup(cpu, s);
-        if (tb && tb_cflags(tb) == s.cflags) {
-            tb_fw_store(jc, s.pc, tb);
-        }
-    }
-    return tb;
-}
-#endif
 #endif
 
 /**
- * tb_lookup_entry:
+ * tb_lookup:
  * @cpu: CPU that will execute the returned translation block
  * @pc: guest PC
  * @cs_base: arch-specific value associated with translation block
@@ -538,11 +253,7 @@ tb_fw_miss(CPUState *cpu, CPUJumpCache *jc, TCGTBCPUState s)
  * Returns: an existing translation block or NULL.
  */
 static inline QEMU_ALWAYS_INLINE TranslationBlock *
-#if TB_FW_DERIVE_ENTRY
-tb_lookup_entry(CPUState *cpu, TCGTBCPUState s, const void **entry)
-#else
 tb_lookup(CPUState *cpu, TCGTBCPUState s)
-#endif
 {
     TranslationBlock *tb;
     CPUJumpCache *jc;
@@ -555,86 +266,44 @@ tb_lookup(CPUState *cpu, TCGTBCPUState s)
 #ifndef CONFIG_USER_ONLY
     if (tb_fw_contains(jc, s.pc)) {
         size_t index = (s.pc - jc->fw_base) >> 1;
-        TBFirmwareSlot slot = qatomic_read(&jc->fw_slots[index]);
 
-        tb = tb_fw_decode(slot);
-        if (likely(slot && tb->cs_base == s.cs_base && tb->flags == s.flags &&
+        tb = qatomic_read(&jc->fw_slots[index]);
+        if (likely(tb && tb->cs_base == s.cs_base && tb->flags == s.flags &&
                    tb_cflags(tb) == s.cflags)) {
-#if TB_FW_DERIVE_ENTRY
-            if (entry) {
-                *entry = (const void *)(tcg_firmware_entry_bias + slot);
-            }
-            goto checked;
-#else
             goto hit;
-#endif
         }
-#if TB_FW_DERIVE_ENTRY
-        tb = tb_fw_miss(cpu, jc, s);
-        goto ordinary;
-#else
         tb = tb_htable_lookup(cpu, s);
         if (tb && tb_cflags(tb) == s.cflags) {
             tb_fw_store(jc, s.pc, tb);
         }
         return tb;
-#endif
     }
 #endif
     hash = tb_jmp_cache_hash_func(s.pc);
-#if TB_FW_DERIVE_ENTRY
-    tb = tb_small_lookup(jc, hash, s);
-    if (likely(tb)) {
-#else
     tb = qatomic_read(&jc->array[hash].tb);
     if (likely(tb &&
                jc->array[hash].pc == s.pc &&
                tb->cs_base == s.cs_base &&
                tb->flags == s.flags &&
                tb_cflags(tb) == s.cflags)) {
-#endif
         goto hit;
     }
 
     tb = tb_htable_lookup(cpu, s);
     if (!tb || tb_cflags(tb) != s.cflags) {
-#if TB_FW_DERIVE_ENTRY
-        goto ordinary;
-#else
         return tb;
-#endif
     }
 
     jc->array[hash].pc = s.pc;
     qatomic_set(&jc->array[hash].tb, tb);
 
 hit:
-#if TB_FW_DERIVE_ENTRY
-    if (entry) {
-        *entry = tb->tc.ptr;
-    }
-checked:
-#endif
     /*
      * As long as tb is not NULL, the contents are consistent.  Therefore,
      * the virtual PC has to match for non-CF_PCREL translations.
      */
     assert((tb_cflags(tb) & CF_PCREL) || tb->pc == s.pc);
     return tb;
-
-#if TB_FW_DERIVE_ENTRY
-ordinary:
-    if (entry && tb) {
-        *entry = tb->tc.ptr;
-    }
-    return tb;
-}
-
-static inline QEMU_ALWAYS_INLINE TranslationBlock *
-tb_lookup(CPUState *cpu, TCGTBCPUState s)
-{
-    return tb_lookup_entry(cpu, s, NULL);
-#endif
 }
 
 static void log_cpu_exec(vaddr pc, CPUState *cpu,
@@ -739,33 +408,16 @@ static inline bool check_for_breakpoints(CPUState *cpu, vaddr pc,
 }
 
 static inline QEMU_ALWAYS_INLINE const void *
-lookup_tb_ptr_with_state(CPUState *cpu, bool proven, vaddr pc,
-                         uint32_t flags, uint64_t cs_base, uintptr_t retaddr)
+lookup_tb_ptr_with_state(CPUState *cpu, TCGTBCPUState s, uintptr_t retaddr)
 {
-#if TB_FW_DERIVE_ENTRY
-    const void *entry = NULL;
-#endif
     TranslationBlock *tb;
-    TCGTBCPUState s;
-
-    /* A lookup may walk a page table in MMIO. I/O is allowed between TBs. */
-    cpu->neg.can_do_io = true;
-    if (proven) {
-        s = (TCGTBCPUState){ .pc = pc, .flags = flags, .cs_base = cs_base };
-    } else {
-        s = tcg_tb_state_getter(cpu)(cpu);
-    }
     s.cflags = tcg_supercache_normalize_cflags(curr_cflags(cpu));
 
     if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
         cpu_loop_exit(cpu);
     }
 
-#if TB_FW_DERIVE_ENTRY
-    tb = tb_lookup_entry(cpu, s, &entry);
-#else
     tb = tb_lookup(cpu, s);
-#endif
     if (tb == NULL) {
         if (unlikely(scp_active)) {
             scp_lookup_miss();          /* P3 miss */
@@ -778,18 +430,17 @@ lookup_tb_ptr_with_state(CPUState *cpu, bool proven, vaddr pc,
     }
 
     if (unlikely(scp_active)) {
-        scp_lookup_hit(cpu, tb, s.pc, proven ? retaddr : GETPC());
+        scp_lookup_hit(cpu, tb, s.pc, retaddr);
     }
-#if TB_FW_DERIVE_ENTRY
-    return entry;
-#else
     return tb->tc.ptr;
-#endif
 }
 
 const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 {
-    return lookup_tb_ptr_with_state(env_cpu(env), false, 0, 0, 0, 0);
+    CPUState *cpu = env_cpu(env);
+    /* The lookup may walk a page table in MMIO between TBs. */
+    cpu->neg.can_do_io = true;
+    return lookup_tb_ptr_with_state(cpu, cpu->cc->tcg_ops->get_tb_cpu_state(cpu), GETPC());
 }
 
 #ifndef CONFIG_USER_ONLY
@@ -797,7 +448,9 @@ const void *tcg_lookup_tb_ptr_proven_state(CPUState *cpu, vaddr pc,
                                            uint32_t flags, uint64_t cs_base,
                                            uintptr_t retaddr)
 {
-    return lookup_tb_ptr_with_state(cpu, true, pc, flags, cs_base, retaddr);
+    TCGTBCPUState s = { .pc = pc, .flags = flags, .cs_base = cs_base };
+    cpu->neg.can_do_io = true;
+    return lookup_tb_ptr_with_state(cpu, s, retaddr);
 }
 #endif
 
@@ -967,7 +620,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
         g_assert(!cpu->running);
         cpu->running = true;
 
-        TCGTBCPUState s = tcg_tb_state_getter(cpu)(cpu);
+        TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
         s.cflags = tcg_supercache_normalize_cflags(curr_cflags(cpu));
 
         /* Execute in a serial context. */
@@ -1628,7 +1281,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 
         while (!cpu_handle_interrupt(cpu, &last_tb)) {
             TranslationBlock *tb;
-            TCGTBCPUState s = tcg_tb_state_getter(cpu)(cpu);
+            TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
             s.cflags = cpu->cflags_next_tb;
 
             /*
@@ -1721,19 +1374,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             if (last_tb && likely(!scp_active)) {
                 uintptr_t addr = tcg_supercache_chain_target(last_tb, tb);
 
-#ifndef CONFIG_USER_ONLY
-                bool track = false;
-                if (addr && !fw_bl_install(cpu, last_tb, tb, tb_exit, s.pc, &track)) {
-                    addr = 0;
-                }
-#endif
                 if (addr) {
                     bool installed = tb_add_jump(last_tb, tb_exit, tb, addr);
-#ifndef CONFIG_USER_ONLY
-                    if (installed && track) {
-                        fw_bl_record(last_tb, tb_exit);
-                    }
-#endif
 
                     if (unlikely(tcg_sc7_stats_active)) {
                         tcg_supercache_note_chain_result(last_tb, tb,
@@ -1821,9 +1463,6 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
         /* Check mandatory TCGCPUOps handlers */
         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
 #ifndef CONFIG_USER_ONLY
-        if (tcg_fw_bl_enabled()) {
-            cpu_add_breakpoint_notifier(&fw_bl_breakpoint_notifier);
-        }
         assert(tcg_ops->cpu_exec_halt);
         assert(tcg_ops->cpu_exec_interrupt);
         assert(tcg_ops->cpu_exec_reset);
@@ -1836,19 +1475,7 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
         tcg_target_initialized = true;
     }
 
-#if !defined(CONFIG_TCG_ARM_TB_STATE) || defined(CONFIG_USER_ONLY)
-    const char *arm_tb_mode = g_getenv("QEMU_TCG_ARM_TB_STATE");
-
-    if (arm_tb_mode && strcmp(arm_tb_mode, "original")) {
-        error_setg(errp, "QEMU_TCG_ARM_TB_STATE=%s requires a QEMU built with "
-                   "--enable-tcg-arm-tb-state and ARM system emulation", arm_tb_mode);
-        return false;
-    }
-#endif
     cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
-#if defined(CONFIG_TCG_ARM_TB_STATE) && !defined(CONFIG_USER_ONLY)
-    cpu->tb_jmp_cache->get_tb_cpu_state = cpu->cc->tcg_ops->get_tb_cpu_state;
-#endif
     tlb_init(cpu);
 #ifndef CONFIG_USER_ONLY
     tcg_iommu_init_notifier_list(cpu);
@@ -1858,16 +1485,6 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
     return true;
 }
 
-#if defined(CONFIG_TCG_ARM_TB_STATE) && !defined(CONFIG_USER_ONLY)
-bool tcg_configure_arm_tb_getter(CPUState *cpu, const char *cpu_type,
-                                uint64_t features, uint64_t features_offset,
-                                Error **errp)
-{
-    return tcg_choose_arm_tb_getter(cpu_type, features, features_offset,
-                                   &cpu->tb_jmp_cache->get_tb_cpu_state, errp);
-}
-#endif
-
 #ifndef CONFIG_USER_ONLY
 void tcg_set_thumb_jmp_range(CPUState *cs, uint64_t first, uint64_t last)
 {
@@ -1876,7 +1493,7 @@ void tcg_set_thumb_jmp_range(CPUState *cs, uint64_t first, uint64_t last)
     size_t span, npages;
 
     /*
-     * At most 16 MiB of guest code: one slot per Thumb halfword.
+     * Limit the guest span to 16 MiB (64 MiB of slots on a 64-bit host).
      * Larger spans use the ordinary cache.
      */
     if (!jc || jc->fw_span || last < first || last - base >= 16 * MiB ||
@@ -1885,7 +1502,7 @@ void tcg_set_thumb_jmp_range(CPUState *cs, uint64_t first, uint64_t last)
     }
     span = last - base + 1;
     npages = DIV_ROUND_UP(span, 2 * TB_FW_PAGE_SLOTS);
-    jc->fw_slots = g_try_new0(TBFirmwareSlot, npages * TB_FW_PAGE_SLOTS);
+    jc->fw_slots = g_try_new0(TranslationBlock *, npages * TB_FW_PAGE_SLOTS);
     jc->fw_populated = g_try_new0(bool, npages);
     if (!jc->fw_slots || !jc->fw_populated) {
         g_clear_pointer(&jc->fw_populated, g_free);

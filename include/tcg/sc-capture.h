@@ -101,7 +101,7 @@ void scc_tb_begin(const TCGContext *s, const TranslationBlock *tb,
 /* H4: first statement of the tcg_gen_code() op loop; gate: scc_in_tb. */
 void scc_op(const TCGContext *s, const TCGOp *op, int num_insns);
 /* H5: tcg_reg_alloc_call() right before tcg_out_call(); gate: scc_in_tb. */
-void scc_helper(const TCGHelperInfo *info, const void *func, const char *target_name);
+void scc_helper(const TCGHelperInfo *info, const void *func);
 
 /* H6: tcg_out_jxx(), all four emit paths. opc == -1 is JMP. */
 void scc_label_jump(const TCGContext *s, const void *insn_start,
@@ -142,7 +142,6 @@ void scc_tb_end(const TCGContext *s, const TranslationBlock *tb,
 /* H16a: tcg_func_start(); gate: scc_active. */
 void scc_translate_begin(void);
 /* H16: target/arm gen_goto_tb(); gate: scc_active. */
-void scc_promote_direct_bl(uint64_t dest_vaddr, int insn_idx);
 void scc_static_exit(unsigned slot, uint64_t dest_vaddr, bool direct,
                      int insn_idx);
 

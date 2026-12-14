@@ -471,14 +471,6 @@ extern bool tcg_use_softmmu;
 extern __thread TCGContext *tcg_ctx;
 extern const void *tcg_code_gen_epilogue;
 extern uintptr_t tcg_splitwx_diff;
-#if defined(CONFIG_TCG_COMPACT_FIRMWARE_INDEX) && !defined(CONFIG_USER_ONLY)
-/* Address one byte before the writable TCG arena. Set before vCPUs run. */
-extern uintptr_t tcg_firmware_slot_bias;
-#ifdef CONFIG_TCG_FIRMWARE_ENTRY_BIAS
-/* Slot zero is empty. All other slots decode relative to both immutable bases. */
-extern uintptr_t tcg_firmware_entry_bias;
-#endif
-#endif
 extern TCGv_env tcg_env;
 
 bool in_code_gen_buffer(const void *p);

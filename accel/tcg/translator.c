@@ -8,8 +8,6 @@
  */
 
 #include "qemu/osdep.h"
-#include "tcg/sc-capture.h"
-#include "exec/fw-direct-bl.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
@@ -121,32 +119,6 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
     return translator_is_same_page(db, dest);
 }
 
-#ifndef CONFIG_USER_ONLY
-static __thread struct {
-    TCGOp *go, *call;
-    uint64_t target;
-    int insn;
-} fw_bl_pending;
-
-bool tcg_fw_bl_pending(void)
-{
-    return fw_bl_pending.go != NULL;
-}
-
-void tcg_fw_bl_cancel(void)
-{
-    fw_bl_pending.go = NULL;
-}
-
-void tcg_fw_bl_mark(TCGOp *go, uint64_t target, int insn)
-{
-    fw_bl_pending.go = go;
-    fw_bl_pending.call = QTAILQ_PREV(go, link);
-    fw_bl_pending.target = target;
-    fw_bl_pending.insn = insn;
-}
-#endif
-
 void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
                      vaddr pc, void *host_pc, const TranslatorOps *ops,
                      DisasContextBase *db)
@@ -158,7 +130,6 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
     /* Initialize DisasContext */
     db->tb = tb;
-    tcg_fw_bl_cancel();
     db->pc_first = pc;
     db->pc_next = pc;
     db->is_jmp = DISAS_NEXT;
@@ -260,14 +231,6 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     if (plugin_enabled) {
         plugin_gen_tb_end(cpu, db->num_insns);
     }
-
-#ifndef CONFIG_USER_ONLY
-    if (tcg_fw_bl_pending() &&
-        tcg_promote_fw_bl(tb, fw_bl_pending.call, fw_bl_pending.go) &&
-        unlikely(scc_active)) {
-        scc_promote_direct_bl(fw_bl_pending.target, fw_bl_pending.insn);
-    }
-#endif
 
     if (qemu_loglevel_mask(CPU_LOG_TB_IN_ASM)
         && qemu_log_in_addr_range(db->pc_first)) {

@@ -18,7 +18,6 @@
  */
 
 #include "qemu/osdep.h"
-#include "qemu/notify.h"
 #include "qemu/main-loop.h"
 #include "exec/cpu-common.h"
 #include "hw/core/cpu.h"
@@ -386,13 +385,6 @@ void process_queued_cpu_work(CPUState *cpu)
 }
 
 /* Add a breakpoint.  */
-static NotifierList breakpoint_notifiers = NOTIFIER_LIST_INITIALIZER(breakpoint_notifiers);
-
-void cpu_add_breakpoint_notifier(Notifier *notifier)
-{
-    notifier_list_add(&breakpoint_notifiers, notifier);
-}
-
 int cpu_breakpoint_insert(CPUState *cpu, vaddr pc, int flags,
                           CPUBreakpoint **breakpoint)
 {
@@ -418,7 +410,6 @@ int cpu_breakpoint_insert(CPUState *cpu, vaddr pc, int flags,
         *breakpoint = bp;
     }
 
-    notifier_list_notify(&breakpoint_notifiers, cpu);
     trace_breakpoint_insert(cpu->cpu_index, pc, flags);
     return 0;
 }

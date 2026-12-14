@@ -2538,20 +2538,6 @@ config_host_data.set('CONFIG_SNAPPY', snappy.found())
 config_host_data.set('CONFIG_SOLARIS', host_os == 'sunos')
 if have_tcg
   config_host_data.set('CONFIG_TCG', 1)
-  config_host_data.set('CONFIG_TCG_ARM_TB_STATE', get_option('tcg_arm_tb_state'))
-  config_host_data.set('CONFIG_TCG_COMPACT_FIRMWARE_INDEX',
-                       have_system and get_option('tcg_compact_firmware_index') and
-                       cc.sizeof('void *') == 8)
-  if get_option('tcg_firmware_entry_bias') and (not have_system or
-      not get_option('tcg_compact_firmware_index') or cc.sizeof('void *') != 8)
-    error('tcg_firmware_entry_bias requires system TCG, a 64-bit host and tcg_compact_firmware_index')
-  endif
-  config_host_data.set('CONFIG_TCG_FIRMWARE_ENTRY_BIAS', get_option('tcg_firmware_entry_bias'))
-  config_host_data.set('CONFIG_TCG_ICOUNT_AIO_DEADLINES', have_system and
-                       (get_option('tcg_icount_aio_deadlines') or
-                        get_option('tcg_icount_aio_scan')))
-  config_host_data.set('CONFIG_TCG_ICOUNT_AIO_SCAN',
-                       have_system and get_option('tcg_icount_aio_scan'))
   config_host_data.set('CONFIG_TCG_INTERPRETER', tcg_arch == 'tci')
 endif
 config_host_data.set('CONFIG_TPM', have_tpm)
@@ -4318,18 +4304,6 @@ endif
 traceable = []
 emulators = {}
 
-helper_spec_object = get_option('tcg_helper_spec_object')
-helper_spec_files = []
-if helper_spec_object != ''
-  if host_os != 'linux' or cpu != 'x86_64' or not have_tcg or 'arm-softmmu' not in target_dirs
-    error('tcg_helper_spec_object requires Linux x86-64 with TCG and the arm-softmmu target')
-  endif
-  if not fs.is_absolute(helper_spec_object) or not fs.is_file(helper_spec_object)
-    error('tcg_helper_spec_object must be the absolute path of an existing relocatable ELF object')
-  endif
-  helper_spec_files = files(helper_spec_object)
-endif
-
 foreach target : target_dirs
   config_target = config_target_mak[target]
   target_name = config_target['TARGET_NAME']
@@ -4347,10 +4321,7 @@ foreach target : target_dirs
   endif
   if target.endswith('-softmmu')
     target_type='system'
-    # The offline scopt linker calls Cortex-M lookup wrappers by ELF identity.
     if host_os == 'linux' and target_base_arch == 'arm' and 'CONFIG_TCG' in config_target
-      link_args += ['-Wl,-u,scopt_arm_lookup_catalog_v1']
-      link_args += cc.get_supported_link_arguments('-Wl,--export-dynamic-symbol=scopt_arm_lookup_catalog_v1')
       if host_machine.cpu_family() == 'x86_64'
         link_args += ['-Wl,-u,scopt_tlb_read_group_v1']
         link_args += cc.get_supported_link_arguments('-Wl,--export-dynamic-symbol=scopt_tlb_read_group_v1')
@@ -4528,15 +4499,11 @@ foreach target : target_dirs
     endif
 
 
-    emulator_objects = [lib.extract_all_objects(recursive: true)]
-    if exe_name == 'qemu-system-arm'
-      emulator_objects += helper_spec_files
-    endif
     emulator = executable(exe_name, exe['sources'],
                install: true,
                c_args: c_args,
                dependencies: arch_deps + exe['dependencies'] + [python_dep, libpython],
-               objects: emulator_objects,
+               objects: lib.extract_all_objects(recursive: true),
                link_depends: [block_syms, qemu_syms],
                link_args: link_args,
                win_subsystem: exe['win_subsystem'])

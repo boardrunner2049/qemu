@@ -83,18 +83,6 @@ option('xen_pci_passthrough', type: 'feature', value: 'auto',
        description: 'Xen PCI passthrough support')
 option('tcg', type: 'feature', value: 'enabled',
        description: 'TCG support')
-option('tcg_arm_tb_state', type: 'boolean', value: false,
-       description: 'per-vCPU ARM TB state getter selection for linked scopt catalogs')
-option('tcg_compact_firmware_index', type: 'boolean', value: false,
-       description: 'store 32-bit TB offsets in the firmware PC index on 64-bit hosts')
-option('tcg_firmware_entry_bias', type: 'boolean', value: false,
-       description: 'derive validated firmware TB entries from compact slot offsets')
-option('tcg_icount_aio_deadlines', type: 'boolean', value: false,
-       description: 'skip empty AioContext virtual timer lists at TCG icount deadlines')
-option('tcg_icount_aio_scan', type: 'boolean', value: false,
-       description: 'specialize icount deadline discovery for one AioContext timer list')
-option('tcg_helper_spec_object', type: 'string', value: '',
-       description: 'external PIC x86-64 relocatable helper catalog for arm-softmmu')
 option('plugins', type: 'boolean', value: false,
        description: 'TCG plugins via shared library loading')
 option('debug_tcg', type: 'boolean', value: false,

@@ -18,7 +18,6 @@
  */
 
 #include "qemu/osdep.h"
-#include "exec/fw-direct-bl.h"
 #include "qemu/interval-tree.h"
 #include "qemu/qtree.h"
 #include "exec/cputlb.h"
@@ -769,7 +768,6 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
         goto done;
     }
     did_flush = true;
-    tcg_fw_bl_discard();
 
     CPU_FOREACH(cpu) {
         tcg_flush_jmp_cache(cpu);
