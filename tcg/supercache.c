@@ -1038,6 +1038,7 @@ static struct {
     GHashTable *trusted_tbs;
     bool experiment_source_index;
     bool experiment_linear_source_scan;
+    bool experiment_linear_host_recovery;
     bool experiment_trusted_set;
     bool experiment_no_tree;
     bool experiment_incoming_chain;
@@ -1152,6 +1153,9 @@ static struct {
     uint64_t chain_skipped_trusted_unsealed;
     uint64_t trusted_poll_entry_exits;
     char *stats_path;
+    /* Bounding interval of all validated private member code, including gaps. */
+    uint64_t private_code_start;
+    uint64_t private_code_end;
 } sc7;
 
 static void sc7_runtime_reset(void);
@@ -1264,6 +1268,7 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
     uint64_t table_end;
     uint64_t n_occupied, next_occupied = 0;
     uint64_t descriptor_spans = 0;
+    uint64_t private_code_start = UINT64_MAX, private_code_end = 0;
     uint32_t expected_member = 0, expected_edge = 0;
     bool trusted;
     uint8_t zero[8] = { 0 };
@@ -1417,6 +1422,8 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
             m->search_offset < r->start_offset) {
             sc7_die("member %u has invalid descriptor/code/search bounds", i);
         }
+        private_code_start = MIN(private_code_start, m->tc_offset);
+        private_code_end = MAX(private_code_end, code_end);
         sc7.source_index[i] = src;
         if (tcg_fw_bl_enabled() && !sc7.direct_bl_member[m->region_index] &&
             sc7_public_has_direct_bl(&supercache.entries[src].record)) {
@@ -1548,6 +1555,11 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
     if (trusted) {
         sc7.trusted_tbs = g_hash_table_new(g_direct_hash, g_direct_equal);
     }
+    /* Widen the bounds at setup for the same-file linear-scan control. */
+    sc7.private_code_start = sc7.experiment_linear_host_recovery ?
+                             0 : private_code_start;
+    sc7.private_code_end = sc7.experiment_linear_host_recovery ?
+                           UINT64_MAX : private_code_end;
     sc7.header = h;
     if (trusted && supercache.sealed_icount) {
         error_report("sealed icount requires regions with complete TB entry prefixes");
@@ -1914,13 +1926,15 @@ static void sc7_write_stats(void)
                            sc7.composed ? "true" : "false");
     g_string_append_printf(j,
         "  \"experiment\": {\"source_index\": %s, "
-        "\"linear_source_scan\": %s, \"trusted_set\": %s, "
+        "\"linear_source_scan\": %s, \"linear_host_recovery\": %s, "
+        "\"trusted_set\": %s, "
         "\"no_tree\": %s, \"incoming_chain\": %s, "
         "\"disable_chaining\": %s, \"no_regions\": %s, "
         "\"no_trusted_exit_chain\": %s, "
         "\"no_trusted_to_trusted_chain\": %s, \"no_sealed_sc6\": %s},\n",
         sc7.experiment_source_index ? "true" : "false",
         sc7.experiment_linear_source_scan ? "true" : "false",
+        sc7.experiment_linear_host_recovery ? "true" : "false",
         sc7.experiment_trusted_set ? "true" : "false",
         sc7.experiment_no_tree ? "true" : "false",
         sc7.experiment_incoming_chain ? "true" : "false",
@@ -2034,6 +2048,8 @@ static void sc7_configure_from_env(void)
                 sc7.experiment_incoming_chain = true;
             } else if (!strcmp(*token, "disable-chaining")) {
                 sc7.experiment_disable_chaining = true;
+            } else if (!strcmp(*token, "linear-host-recovery")) {
+                sc7.experiment_linear_host_recovery = true;
             } else if (!strcmp(*token, "no-regions")) {
                 sc7.experiment_no_regions = true;
             } else if (!strcmp(*token, "no-trusted-exit-chain")) {
@@ -3234,6 +3250,11 @@ static G_NORETURN void sc7_trusted_recovery_fatal(uint32_t region_index,
 
 static bool sc7_trusted_region_for_host(uint64_t offset, uint32_t *index)
 {
+    /* Public TBs and new translations typically lie outside every member.
+     * Keep the exact body test below for prefixes, gaps and private code. */
+    if (offset < sc7.private_code_start || offset >= sc7.private_code_end) {
+        return false;
+    }
     for (uint32_t ri = 0; ri < sc7.header.n_regions; ri++) {
         Sc7RegionEntry *r = &sc7.regions[ri];
 
