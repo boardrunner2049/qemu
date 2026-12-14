@@ -39,6 +39,9 @@ reset:
     ldr r1, =0x20026
     bkpt 0xab
     b .
+.section .distant, "ax"
+    it eq
+    moveq r1, #1
 """
 C_TYPE = """\
 #include <stdint.h>
@@ -55,7 +58,9 @@ def build_fixture(work):
     (work / "guest.S").write_text(ASM)
     (work / "type.c").write_text(C_TYPE)
     for command in (["arm-none-eabi-as", "guest.S", "-o", "guest.o"],
-                    ["arm-none-eabi-ld", "-Ttext=0x08004000", "-e", "reset", "guest.o", "-o", "guest.elf"],
+                    ["arm-none-eabi-ld", "-Ttext=0x08004000",
+                     "--section-start=.distant=0x0c004008", "-e", "reset",
+                     "guest.o", "-o", "guest.elf"],
                     ["cc", "-g", "-c", "type.c", "-o", "type.o"]):
         subprocess.run(command, cwd=work, check=True)
 
@@ -91,6 +96,14 @@ def lookup_commands(descriptor, host, limit):
     ]
 
 
+def flush_commands():
+    return ["call ((void(*)(void*))cpu_exec_end)($cpu)",
+            "call ((void(*)())start_exclusive)()",
+            "call ((void(*)(void*))tb_flush)($cpu)",
+            "call ((void(*)())end_exclusive)()",
+            "call ((void(*)(void*))cpu_exec_start)($cpu)"]
+
+
 def check_lookup(work, command, env, pc, normal, singleton, normal_first):
     """A descriptor must own its native midpoint and recover its own guest PC."""
     order = (0, 2, 2, 0, 1) if normal_first else (2, 0, 2, 0, 1)
@@ -105,9 +118,7 @@ def check_lookup(work, command, env, pc, normal, singleton, normal_first):
     for cycle in range(2):
         if cycle:
             # Match QEMU's exclusive context for a real whole-TB-cache flush.
-            commands += ["call ((void(*)(void*))cpu_exec_end)($cpu)", "call ((void(*)())start_exclusive)()",
-                         "call ((void(*)(void*))tb_flush)($cpu)", "call ((void(*)())end_exclusive)()",
-                         "call ((void(*)(void*))cpu_exec_start)($cpu)"]
+            commands.extend(flush_commands())
         for limit in order:
             desc, host = singleton if limit else normal
             commands.extend(lookup_commands(desc, host, limit))
@@ -131,6 +142,47 @@ def check_lookup(work, command, env, pc, normal, singleton, normal_first):
         raise AssertionError(f"failed at PC {pc:#x}, normal_first={normal_first}\n{r.stdout}\n{r.stderr}")
 
 
+def check_contexts(work, command, env, units, base):
+    """Alternate between two real IT states at the same immutable ROM PC."""
+    pc = 0x0c00400a
+    variants = {u.record.cs_base: u for u in units if u.record.pc == pc}
+    assert len(variants) == 2
+    commands = [
+        "set pagination off", "set confirm off", "add-symbol-file type.o 0",
+        f"break *tb_htable_lookup if *(unsigned long long*)($rsp+8)=={RESET}",
+        "run", "disable 1", "set $cpu=(void*)$rdi",
+        "set $key=*(struct guest_key*)($rsp+8)", f"set $key.pc={pc}",
+    ]
+    lookup = "((void*(*)(void*,struct guest_key))tb_htable_lookup)($cpu,$key)"
+    states = list(variants)
+
+    def check(state):
+        descriptor = base + variants[state].record.tb_offset
+        commands.extend([f"set $key.cs_base={state}", f"set $tb={lookup}",
+                         f'printf "CONTEXT %d\\n", $tb==(void*){descriptor}'])
+
+    for state in states * 2:
+        check(state)
+    commands.append("call ((void(*)(void*,long))tb_phys_invalidate)($tb,-1)")
+    check(states[0])
+    commands.extend(flush_commands())
+    for state in states * 2:
+        check(state)
+    # An unseen flag may take the same compressed branch as a captured key.
+    # The final full-key guard must still reject it.
+    commands += ["set $key.flags ^= 0x40000000", f"set $tb={lookup}"]
+    script = work / "contexts.gdb"
+    script.write_text("\n".join(commands) + "\n")
+    gdb = ["setarch", "x86_64", "-R", "gdb", "-q", "-nx", "-batch", "-x",
+           script, "--args", *command]
+    result = subprocess.run(gdb, cwd=work, env=env, capture_output=True,
+                            text=True, timeout=30)
+    miss = f"sealed supercache miss at pc=0x{pc:x}"
+    if (result.stdout.splitlines().count("CONTEXT 1") != 9 or
+            miss not in result.stdout + result.stderr):
+        raise AssertionError(result.stdout + result.stderr)
+
+
 def test(qemu, work):
     build_fixture(work)
     cache = work / "cache.sc"
@@ -140,12 +192,16 @@ def test(qemu, work):
                "cortexm-soc.ram_baseaddr0=0x20000000", "-global", "armv7m.init-nsvtor=0x08004000",
                "-display", "none", "-icount", "shift=4,sleep=off,align=off", "-semihosting-config",
                "enable=on,target=native", "-kernel", str(work / "guest.elf"), "-accel", accel + str(cache)]
+    # Keep the deadline and hot TBs at RESET in a sparse, >32 MiB ROM span.
+    ranges = "8004008-8004018,c004008-c00400c"
     env = {k: v for k, v in os.environ.items() if not k.startswith("QEMU_SC")}
     subprocess.run(["setarch", "x86_64", "-R", *command], cwd=work, timeout=30, check=True,
-                   env=env | {"QEMU_SCOPT_SEALED_RANGES": "8004008-8004018",
+                   env=env | {"QEMU_SCOPT_SEALED_RANGES": ranges,
+                              "QEMU_SCOPT_SEALED_THUMB_IT": "1",
                               "QEMU_SCOPT_SEALED_TRACE": str(work / "coverage.trace")})
     public = read_sc(cache, strict=True)
     units = public.units()
+    assert any(u.record.pc == 0x0c004008 for u in units)
     base = public.header.code_address
     limits = {u.record.icount: u for u in units if u.record.pc == RESET}
     assert set(limits) == {1, 7}
@@ -156,6 +212,8 @@ def test(qemu, work):
         for first in (True, False):
             check_lookup(work, command, env | {"QEMU_SC_SEALED": "icount", "QEMU_SC_IMMUTABLE_FIRMWARE": "1"},
                          pc, normal, short, first)
+    check_contexts(work, command, env | {"QEMU_SC_SEALED": "icount"},
+                   units, base)
     check(RESET, native(limits[7]), native(limits[1]))
     check(RESET + 2, native(solo), native(solo))
     private = work / "region.sc"

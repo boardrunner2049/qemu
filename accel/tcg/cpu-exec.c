@@ -422,6 +422,10 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
     if (phys_pc == -1) {
         return NULL;
     }
+    /* The sealed index owns ordinary and deadline-limited guest keys. */
+    if (unlikely(tcg_supercache_sealed())) {
+        return tcg_supercache_lookup(cpu, s, phys_pc);
+    }
     desc.page_addr0 = phys_pc;
     h = tb_hash_func(phys_pc, (s.cflags & CF_PCREL ? 0 : s.pc),
                      s.flags, s.cs_base, s.cflags);

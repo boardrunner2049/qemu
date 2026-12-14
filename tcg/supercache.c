@@ -17,6 +17,7 @@
 #if defined(CONFIG_LINUX) && defined(HOST_X86_64)
 
 #include "qemu/cacheflush.h"
+#include "qemu/host-utils.h"
 #include "qemu/mprotect.h"
 #include "qemu/plugin.h"
 #include "qemu/units.h"
@@ -102,6 +103,24 @@ typedef struct SupercacheFlatPage {
     uint32_t count;
 } SupercacheFlatPage;
 
+/*
+ * A PC slot names either a choice of records for one exact key, or a
+ * radix branch for contexts sharing this PC. Zero denotes a missing slot.
+ * index_resize already bounds the record count below the tag bit.
+ */
+#define SEALED_BRANCH (UINT32_C(1) << 31)
+
+typedef struct SealedBranch {
+    uint32_t child[16];
+    unsigned word, shift;
+} SealedBranch;
+
+typedef struct SealedChoice {
+    uint32_t first;       /* newest record first, including invalid records */
+    uint32_t normal;      /* newest usable exact record */
+    uint32_t singleton;   /* newest usable one-instruction record */
+} SealedChoice;
+
 static struct {
     char *path;
     int fd;
@@ -113,6 +132,8 @@ static struct {
     uint32_t entry_count;
     uint32_t entry_capacity;
     uint32_t bucket_count;
+    GArray *sealed_branches;
+    GArray *sealed_choices;
     uint32_t *flat_direct;
     uint64_t flat_direct_size;
     SupercacheFlatPage *flat_pages;
@@ -562,6 +583,167 @@ static uint32_t flat_pc_hash(uint64_t pc)
     return pc * UINT32_C(2654435761);
 }
 
+/*
+ * The direct PC slot accounts for pc. Every other bit of record_key is
+ * represented here. The final lookup_entry equality check also rejects
+ * absent keys whose differences lie in a compressed-away prefix.
+ */
+static uint64_t sealed_key_word(const SupercacheKey *k, unsigned word)
+{
+    switch (word) {
+    case 0:
+        return (uint64_t)k->flags << 32 | k->cflags;
+    case 1:
+        return k->cs_base;
+    default:
+        return k->page_addr0;
+    }
+}
+
+static unsigned sealed_digit(const SealedBranch *branch,
+                             const SupercacheKey *key)
+{
+    return (sealed_key_word(key, branch->word) >> branch->shift) & 15;
+}
+
+static int sealed_record_order(const void *ap, const void *bp)
+{
+    uint32_t ai = *(const uint32_t *)ap, bi = *(const uint32_t *)bp;
+    SupercacheKey a = record_key(&supercache.entries[ai].record);
+    SupercacheKey b = record_key(&supercache.entries[bi].record);
+
+    if (a.pc != b.pc) {
+        return a.pc < b.pc ? -1 : 1;
+    }
+    for (unsigned w = 0; w < 3; w++) {
+        uint64_t x = sealed_key_word(&a, w), y = sealed_key_word(&b, w);
+
+        if (x != y) {
+            return x < y ? -1 : 1;
+        }
+    }
+    return (ai > bi) - (ai < bi);
+}
+
+/* Refresh at load, invalidation and flush. Never walk duplicates at dispatch. */
+static void sealed_refresh_choice(SealedChoice *choice)
+{
+    choice->normal = choice->singleton = 0;
+    for (uint32_t id = choice->first; id; ) {
+        SupercacheEntry *e = &supercache.entries[id - 1];
+        TranslationBlock *tb = (void *)((uint8_t *)supercache.buffer +
+                                         e->record.tb_offset);
+
+        if (!e->invalid && (!(e->used || e->deadline_host_only) ||
+                            !(tb_cflags(tb) & CF_INVALID))) {
+            if (!choice->normal) {
+                choice->normal = id;
+            }
+            if (e->record.icount == 1) {
+                choice->singleton = id;
+                break;
+            }
+        }
+        id = e->flat_next;
+    }
+}
+
+static uint32_t sealed_build_slot(const uint32_t *order, uint32_t n,
+                                  unsigned word)
+{
+    SupercacheKey first = record_key(&supercache.entries[order[0]].record);
+    SupercacheKey last = record_key(&supercache.entries[order[n - 1]].record);
+
+    for (; word < 3; word++) {
+        uint64_t diff = sealed_key_word(&first, word) ^
+                        sealed_key_word(&last, word);
+
+        if (diff) {
+            SealedBranch branch = { .word = word,
+                                    .shift = (63 - clz64(diff)) & ~3u };
+            uint32_t begin = 0;
+            unsigned digit = sealed_digit(&branch, &first);
+
+            for (uint32_t i = 1; i < n; i++) {
+                SupercacheKey k =
+                    record_key(&supercache.entries[order[i]].record);
+                unsigned next = sealed_digit(&branch, &k);
+
+                if (next != digit) {
+                    branch.child[digit] = sealed_build_slot(order + begin,
+                                                            i - begin, word);
+                    begin = i;
+                    digit = next;
+                }
+            }
+            branch.child[digit] = sealed_build_slot(order + begin, n - begin,
+                                                    word);
+            g_array_append_val(supercache.sealed_branches, branch);
+            return SEALED_BRANCH | (supercache.sealed_branches->len - 1);
+        }
+    }
+
+    SealedChoice choice = { .first = order[n - 1] + 1 };
+
+    for (uint32_t i = 1; i < n; i++) {
+        supercache.entries[order[i]].flat_next = order[i - 1] + 1;
+    }
+    sealed_refresh_choice(&choice);
+    g_array_append_val(supercache.sealed_choices, choice);
+    return supercache.sealed_choices->len;
+}
+
+static void sealed_index_init(void)
+{
+    g_autofree uint32_t *order = g_new(uint32_t, supercache.entry_count);
+    uint32_t n = 0;
+
+    supercache.sealed_branches = g_array_new(false, false,
+                                             sizeof(SealedBranch));
+    supercache.sealed_choices = g_array_new(false, false, sizeof(SealedChoice));
+    for (uint32_t i = 0; i < supercache.entry_count; i++) {
+        if (!(supercache.entries[i].record.cflags & CF_PCREL)) {
+            order[n++] = i;
+        }
+    }
+    qsort(order, n, sizeof(*order), sealed_record_order);
+    for (uint32_t i = 0; i < n; ) {
+        uint64_t pc = supercache.entries[order[i]].record.pc;
+        uint32_t begin = i++;
+
+        while (i < n && supercache.entries[order[i]].record.pc == pc) {
+            i++;
+        }
+        supercache.flat_direct[pc - supercache.flat_guest_base] =
+            sealed_build_slot(order + begin, i - begin, 0);
+    }
+}
+
+static SealedChoice *sealed_choice(const SupercacheKey *key)
+{
+    uint64_t offset = key->pc - supercache.flat_guest_base;
+    uint32_t slot;
+
+    if ((key->cflags & CF_PCREL) || offset >= supercache.flat_direct_size) {
+        return NULL;
+    }
+    slot = supercache.flat_direct[offset];
+    /*
+     * Each branch consumes a different nibble of the 192-bit context:
+     * at most 48 direct array accesses, independent of cache size. A
+     * single-context PC reaches its choice without any radix accesses.
+     */
+    while (slot & SEALED_BRANCH) {
+        uint32_t index = slot & ~SEALED_BRANCH;
+        const SealedBranch *b = &g_array_index(supercache.sealed_branches,
+                                               SealedBranch, index);
+
+        slot = b->child[sealed_digit(b, key)];
+    }
+    return slot ? &g_array_index(supercache.sealed_choices, SealedChoice,
+                                 slot - 1) : NULL;
+}
+
 static void flat_index_init(void)
 {
     uint64_t min_pc = UINT64_MAX;
@@ -577,6 +759,10 @@ static void flat_index_init(void)
         if (record->cflags & CF_PCREL) {
             continue;
         }
+        if (record->pc > UINT64_MAX - MAX(record->guest_size, 1)) {
+            error_report("supercache-flat guest PC range overflows");
+            exit(EXIT_FAILURE);
+        }
         min_pc = MIN(min_pc, record->pc);
         max_pc = MAX(max_pc, record->pc + MAX(record->guest_size, 1));
     }
@@ -588,12 +774,21 @@ static void flat_index_init(void)
                      "disable supercache-flat for this firmware");
         exit(EXIT_FAILURE);
     }
-    if (max_pc - min_pc <= SUPERCACHE_FLAT_DIRECT_SPAN) {
+    /*
+     * Sealed dispatch indexes every exact guest PC directly, including
+     * discontiguous firmware segments. index_map reserves virtual space;
+     * only pages containing populated slots need physical backing.
+     */
+    if (supercache.sealed || max_pc - min_pc <= SUPERCACHE_FLAT_DIRECT_SPAN) {
         supercache.flat_guest_base = min_pc;
         supercache.flat_direct_size = max_pc - min_pc;
         supercache.flat_direct = index_map(
             (size_t)supercache.flat_direct_size *
             sizeof(*supercache.flat_direct));
+        if (supercache.sealed) {
+            sealed_index_init();
+            return;
+        }
         for (uint32_t i = 0; i < supercache.entry_count; i++) {
             const SupercacheRecord *record = &supercache.entries[i].record;
 
@@ -3175,6 +3370,12 @@ void tcg_supercache_runtime_reset(void)
             supercache.entries[i].deadline_host_only = false;
             supercache.entries[i].invalid = false;
         }
+        if (supercache.sealed_choices) {
+            for (unsigned i = 0; i < supercache.sealed_choices->len; i++) {
+                sealed_refresh_choice(&g_array_index(supercache.sealed_choices,
+                                                     SealedChoice, i));
+            }
+        }
         sc6_runtime_reset();                        /* Q6 */
         sc7_runtime_reset();
     }
@@ -4349,6 +4550,43 @@ TranslationBlock *tcg_supercache_lookup(CPUState *cpu, TCGTBCPUState state,
     if (!supercache.initialized) {
         return NULL;
     }
+    if (supercache.sealed) {
+        SealedChoice *choice = sealed_choice(&key);
+
+        if (choice && choice->normal) {
+            tb = lookup_entry(cpu, state, &key,
+                              &supercache.entries[choice->normal - 1], true);
+            if (tb) {
+                return tb;
+            }
+        }
+        /*
+         * An ordinary icount deadline may run one instruction. Rewind,
+         * debug and instrumentation modes must match their exact key.
+         */
+        if (supercache.sealed_icount && (key.cflags & CF_COUNT_MASK) &&
+            (key.cflags & ~(CF_COUNT_MASK | CF_CLUSTER_MASK)) == CF_USE_ICOUNT) {
+            SupercacheKey one = key;
+
+            one.cflags &= ~CF_COUNT_MASK;
+            choice = sealed_choice(&one);
+            if (choice && choice->singleton) {
+                state.cflags = one.cflags;
+                tb = lookup_entry(cpu, state, &one,
+                                  &supercache.entries[choice->singleton - 1],
+                                  false);
+                if (tb) {
+                    supercache.sealed_deadline_singletons++;
+                    return tb;
+                }
+            }
+        }
+        error_report("sealed supercache miss at pc=0x%" PRIx64
+                     " flags=0x%" PRIx32 " cs_base=0x%" PRIx64
+                     " cflags=0x%" PRIx32,
+                     key.pc, key.flags, key.cs_base, key.cflags);
+        exit(EXIT_FAILURE);
+    }
     if (supercache.flat_direct && !(state.cflags & CF_PCREL) &&
         state.pc >= supercache.flat_guest_base &&
         state.pc - supercache.flat_guest_base <
@@ -4384,42 +4622,6 @@ TranslationBlock *tcg_supercache_lookup(CPUState *cpu, TCGTBCPUState state,
         if (tb) {
             return tb;
         }
-    }
-
-    /* A plain icount deadline caps the number of guest instructions that
-     * may execute. QEMU already allows a shorter TB at a branch. The
-     * canonical single-instruction public TB is within any positive cap,
-     * retains the ordinary decrement/IRQ prefix and cannot overrun it.
-     * Rewind, stepping, no-IRQ and instrumented modes require exact keys. */
-    if (supercache.sealed_icount && (key.cflags & CF_COUNT_MASK) &&
-        (key.cflags & ~(CF_COUNT_MASK | CF_CLUSTER_MASK)) == CF_USE_ICOUNT) {
-        SupercacheKey one = key;
-
-        one.cflags &= ~CF_COUNT_MASK;
-        state.cflags = one.cflags;
-        for (link = flat_link; link; link = supercache.entries[link - 1].flat_next) {
-            SupercacheEntry *entry = &supercache.entries[link - 1];
-            if (entry->record.icount == 1) {
-                tb = lookup_entry(cpu, state, &one, entry, false);
-                if (tb) {
-                    supercache.sealed_deadline_singletons++;
-                    return tb;
-                }
-            }
-        }
-        state.cflags = key.cflags;
-    }
-
-    /* Every sealed transfer must resolve in the precompiled record set.
-     * A missing context or special-mode record is fatal even if another
-     * translation of this guest PC is present. */
-    if (supercache.sealed) {
-        error_report("sealed supercache miss at pc=0x%" PRIx64
-                     " flags=0x%" PRIx32 " cs_base=0x%" PRIx64
-                     " cflags=0x%" PRIx32,
-                     (uint64_t)state.pc, state.flags,
-                     (uint64_t)state.cs_base, state.cflags);
-        exit(EXIT_FAILURE);
     }
 
     bucket = key_hash(&key) & (supercache.bucket_count - 1);
@@ -4792,6 +4994,22 @@ bool tcg_supercache_flat_invalidate(TranslationBlock *tb)
     uint32_t low = 0;
     uint32_t high = supercache.entry_count;
 
+    /*
+     * tb-maint has just set CF_INVALID. Update the exact-key choices even
+     * for a non-flat sealed cache, whose TB still needs normal QHT removal.
+     * Private descriptors have their own lifetime and never occupy a slot.
+     */
+    if (supercache.initialized && supercache.sealed) {
+        SupercacheKey key = { .pc = tb->pc, .cs_base = tb->cs_base,
+                              .flags = tb->flags,
+                              .cflags = tb_cflags(tb) & ~CF_INVALID,
+                              .page_addr0 = tb_page_addr0(tb) };
+        SealedChoice *choice = sealed_choice(&key);
+
+        if (choice) {
+            sealed_refresh_choice(choice);
+        }
+    }
     if (!supercache.initialized || !supercache.flat ||
         (uint8_t *)tb < (uint8_t *)supercache.buffer ||
         (uint8_t *)tb - (uint8_t *)supercache.buffer >= supercache.size) {
