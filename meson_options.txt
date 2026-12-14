@@ -89,6 +89,8 @@ option('debug_tcg', type: 'boolean', value: false,
        description: 'TCG debugging')
 option('debug_remap', type: 'boolean', value: false,
        description: 'syscall buffer debugging support')
+option('supercache', type: 'boolean', value: false,
+       description: 'Build SuperCache capture, profiling and replay for system TCG')
 option('tcg_interpreter', type: 'boolean', value: false,
        description: 'TCG with bytecode interpreter (slow)')
 option('safe_stack', type: 'boolean', value: false,

@@ -20,7 +20,7 @@
 #ifndef TCG_SC_CAPTURE_H
 #define TCG_SC_CAPTURE_H
 
-#ifdef CONFIG_USER_ONLY
+#if defined(CONFIG_USER_ONLY) || !defined(CONFIG_SUPERCACHE)
 /*
  * sc-capture.c is system-mode only (the supercache is).  The hooks in the
  * shared tcg.c and backend are then dead code that the compiler removes.

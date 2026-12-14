@@ -1138,6 +1138,7 @@ typedef struct TCGOutOpSubtract {
 
 #include "tcg/supercache.h"
 
+#ifdef CONFIG_SUPERCACHE
 const void *tcg_target_tb_ret_addr(void)
 {
 #ifdef HOST_X86_64
@@ -1146,6 +1147,7 @@ const void *tcg_target_tb_ret_addr(void)
     return NULL;
 #endif
 }
+#endif
 
 #ifndef CONFIG_TCG_INTERPRETER
 /* Validate CPUTLBDescFast placement. */

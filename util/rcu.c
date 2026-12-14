@@ -183,7 +183,10 @@ static struct rcu_head dummy;
 static struct rcu_head *head = &dummy, **tail = &dummy.next;
 static int rcu_call_count;
 static QemuEvent rcu_call_ready_event;
+#ifdef CONFIG_SUPERCACHE
 static QemuEvent rcu_worker_started;
+#endif
+
 
 static void enqueue(struct rcu_head *node)
 {
@@ -253,19 +256,23 @@ retry:
     return node;
 }
 
+#ifdef CONFIG_SUPERCACHE
 void rcu_wait_for_worker_startup(void)
 {
     qemu_event_wait(&rcu_worker_started);
 }
 
+#endif
 static void *call_rcu_thread(void *opaque)
 {
     struct rcu_head *node;
 
+#ifdef CONFIG_SUPERCACHE
     /* The thread wrapper has finished its startup allocations. Signal before
      * acquiring any RCU lock or the BQL.
      */
     qemu_event_set(&rcu_worker_started);
+#endif
     rcu_register_thread();
 
     for (;;) {
@@ -418,7 +425,9 @@ static void rcu_init_complete(void)
     qemu_event_init(&rcu_gp_event, true);
 
     qemu_event_init(&rcu_call_ready_event, false);
+#ifdef CONFIG_SUPERCACHE
     qemu_event_init(&rcu_worker_started, false);
+#endif
 
     /* The caller is assumed to have BQL, so the call_rcu thread
      * must have been quiescent even after forking, just recreate it.

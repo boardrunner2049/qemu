@@ -22,7 +22,6 @@
  * non-NULL value of 'tb'.  Strictly speaking pc is only needed for
  * CF_PCREL, but it's used always for simplicity.
  */
-
 typedef struct CPUJumpCache {
     struct rcu_head rcu;
     struct {

@@ -34,7 +34,9 @@ void force_python_link(void) {
 struct qemu_plugin_cb {
     struct qemu_plugin_ctx *ctx;
     union qemu_plugin_cb_sig f;
+#ifdef CONFIG_SUPERCACHE
     qemu_plugin_tb_restore_check_t restore_check;
+#endif
     void *udata;
     QLIST_ENTRY(qemu_plugin_cb) entry;
 };
@@ -179,13 +181,17 @@ do_plugin_register_cb(qemu_plugin_id_t id, enum qemu_plugin_event ev,
         if (cb) {
             cb->f.generic = func;
             cb->udata = udata;
+#ifdef CONFIG_SUPERCACHE
             cb->restore_check = restore_check;
+#endif
         } else {
             cb = g_new(struct qemu_plugin_cb, 1);
             cb->ctx = ctx;
             cb->f.generic = func;
             cb->udata = udata;
+#ifdef CONFIG_SUPERCACHE
             cb->restore_check = restore_check;
+#endif
             ctx->callbacks[ev] = cb;
             QLIST_INSERT_HEAD_RCU(&plugin.cb_lists[ev], cb, entry);
             if (!test_bit(ev, plugin.mask)) {
@@ -497,6 +503,7 @@ void plugin_register_vcpu_mem_cb(GArray **arr,
  * The callback function has been loaded from an external library so we do not
  * have type information
  */
+#ifdef CONFIG_SUPERCACHE
 QEMU_DISABLE_CFI
 bool qemu_plugin_tb_restore_omittable(CPUState *cpu, vaddr pc, uint32_t size)
 {
@@ -517,6 +524,7 @@ bool qemu_plugin_tb_restore_omittable(CPUState *cpu, vaddr pc, uint32_t size)
     }
     return any;
 }
+#endif
 
 QEMU_DISABLE_CFI
 unsigned qemu_plugin_tb_trans_cb(CPUState *cpu, struct qemu_plugin_tb *tb)
@@ -532,7 +540,9 @@ unsigned qemu_plugin_tb_trans_cb(CPUState *cpu, struct qemu_plugin_tb *tb)
         qemu_plugin_vcpu_tb_trans_cb_t func = cb->f.vcpu_tb_trans;
 
         func(cb->ctx->id, tb);
+#ifdef CONFIG_SUPERCACHE
         callbacks++;
+#endif
     }
     return callbacks;
 }

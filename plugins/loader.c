@@ -42,7 +42,9 @@
 QEMU_BUILD_BUG_ON(QEMU_PLUGIN_EV_MAX > 32);
 
 struct qemu_plugin_desc {
+#ifdef CONFIG_SUPERCACHE
     GModule *preloaded;
+#endif
     char *path;
     char **argv;
     QTAILQ_ENTRY(qemu_plugin_desc) entry;
@@ -189,8 +191,11 @@ static int plugin_load(struct qemu_plugin_desc *desc, const qemu_info_t *info, E
     memset(ctx, 0, sizeof(*ctx));
     ctx->desc = desc;
 
+#ifdef CONFIG_SUPERCACHE
     ctx->handle = g_steal_pointer(&desc->preloaded);
-    if (!ctx->handle) {
+    if (!ctx->handle)
+#endif
+    {
         ctx->handle = g_module_open(desc->path, G_MODULE_BIND_LOCAL);
     }
     if (ctx->handle == NULL) {
@@ -281,13 +286,16 @@ static void plugin_desc_free(struct qemu_plugin_desc *desc)
         g_free(desc->argv[i]);
     }
     g_free(desc->argv);
+#ifdef CONFIG_SUPERCACHE
     if (desc->preloaded) {
         g_module_close(desc->preloaded);
     }
+#endif
     g_free(desc->path);
     g_free(desc);
 }
 
+#ifdef CONFIG_SUPERCACHE
 /* Map plugin code before the supercache fingerprints executable mappings.
  * Registration still takes place at the normal machine initialization stage. */
 void qemu_plugin_preload_list(QemuPluginList *head, Error **errp)
@@ -312,6 +320,8 @@ void qemu_plugin_preload_list(QemuPluginList *head, Error **errp)
  * Note: the descriptor of each successfully installed plugin is removed
  * from the list given by @head.
  */
+#endif
+
 int qemu_plugin_load_list(QemuPluginList *head, Error **errp)
 {
     struct qemu_plugin_desc *desc, *next;

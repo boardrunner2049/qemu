@@ -27,9 +27,12 @@ user_ss.add(files(
   'user-exec-stub.c',
 ))
 
+if get_option('supercache')
+  system_ss.add(files('sc-profile.c'))
+endif
+
 system_ss.add(files(
   'cputlb.c',
-  'sc-profile.c',
   'icount-common.c',
   'monitor.c',
   'tcg-accel-ops.c',

@@ -22,7 +22,7 @@
 #include "disas/disas.h"
 #include "tb-internal.h"
 
-void translator_set_can_do_io(bool val)
+static void set_can_do_io(bool val)
 {
     QEMU_BUILD_BUG_ON(sizeof_field(CPUState, neg.can_do_io) != 1);
     tcg_gen_st8_i32(tcg_constant_i32(val), tcg_env,
@@ -219,13 +219,13 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
          * Encode that contract in captured hot TBs instead of mutating every
          * executable page when the cache is loaded. */
 #ifdef CONFIG_SOFTMMU
-        translator_set_can_do_io(tcg_sc_capture_ranges && !(tb_cflags(tb) & CF_USE_ICOUNT));
+        set_can_do_io(tcg_sc_capture_ranges && !(tb_cflags(tb) & CF_USE_ICOUNT));
 #else
-        translator_set_can_do_io(false);
+        set_can_do_io(false);
 #endif
     }
     tcg_ctx->emit_before_op = db->insn_start;
-    translator_set_can_do_io(true);
+    set_can_do_io(true);
     tcg_ctx->emit_before_op = NULL;
 
     /* May be used by disas_log or plugin callbacks. */

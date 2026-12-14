@@ -8,7 +8,7 @@
 
 typedef struct TCGContext TCGContext;
 
-#ifdef CONFIG_SOFTMMU
+#if defined(CONFIG_SOFTMMU) && defined(CONFIG_SUPERCACHE)
 void tcg_supercache_configure(const char *path, bool flat, int splitwx,
                               unsigned max_threads);
 extern bool tcg_sc_configured;
@@ -204,6 +204,8 @@ tcg_supercache_code_invalidated(tb_page_addr_t start,
     return false;
 }
 
+#define tcg_sc_capture_ranges false
+#define tcg_sc_prepare_requested false
 #define tcg_sc6_stats_active false
 #define tcg_sc7_stats_active false
 static inline void tcg_supercache_mapping_changed(CPUState *cpu)

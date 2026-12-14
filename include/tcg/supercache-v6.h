@@ -13,6 +13,10 @@
  * Defined by the system-mode tcg/supercache.c; the supercache is
  * system-mode only.
  */
+#ifdef CONFIG_SUPERCACHE
 void tcg_supercache_v6_forbid(void);
+#else
+static inline void tcg_supercache_v6_forbid(void) { }
+#endif
 
 #endif

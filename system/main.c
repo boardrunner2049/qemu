@@ -61,6 +61,7 @@ static void *qemu_default_main(void *opaque)
 
 int (*qemu_main)(void);
 
+#ifdef CONFIG_SUPERCACHE
 static bool qemu_accel_has_supercache(const char *arg)
 {
     const char *option = arg;
@@ -131,6 +132,7 @@ static void qemu_supercache_check_aslr(int argc, char **argv)
     }
 #endif
 }
+#endif
 
 #ifdef CONFIG_DARWIN
 static int os_darwin_cfrunloop_main(void)
@@ -142,7 +144,9 @@ int (*qemu_main)(void) = os_darwin_cfrunloop_main;
 #endif
 int main(int argc, char **argv)
 {
+#ifdef CONFIG_SUPERCACHE
     qemu_supercache_check_aslr(argc, argv);
+#endif
     qemu_host_clock_start();
     qemu_init(argc, argv);
 

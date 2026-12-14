@@ -248,8 +248,9 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
     /* we should never be trying to look up an INVALID tb */
     tcg_debug_assert(!(s.cflags & CF_INVALID));
 
-    jc = cpu->tb_jmp_cache;
     hash = tb_jmp_cache_hash_func(s.pc);
+    jc = cpu->tb_jmp_cache;
+
     tb = qatomic_read(&jc->array[hash].tb);
     if (likely(tb &&
                jc->array[hash].pc == s.pc &&
@@ -260,7 +261,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
     }
 
     tb = tb_htable_lookup(cpu, s);
-    if (!tb || tb_cflags(tb) != s.cflags) {
+    if (!tb || (tcg_supercache_enabled() && tb_cflags(tb) != s.cflags)) {
         return tb;
     }
 
@@ -413,7 +414,7 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     return lookup_tb_ptr_with_state(cpu, cpu->cc->tcg_ops->get_tb_cpu_state(cpu), GETPC());
 }
 
-#ifndef CONFIG_USER_ONLY
+#if defined(CONFIG_SUPERCACHE) && !defined(CONFIG_USER_ONLY)
 const void *tcg_lookup_tb_ptr_proven_state(CPUState *cpu, vaddr pc,
                                            uint32_t flags, uint64_t cs_base,
                                            uintptr_t retaddr)
@@ -673,7 +674,10 @@ static inline bool tb_add_jump(TranslationBlock *tb, int n,
         goto out_unlock_next;
     }
 
-    /* patch the native jump address */
+    /* A zero override selects the ordinary destination under its lock. */
+    if (!addr) {
+        addr = (uintptr_t)tb_next->tc.ptr;
+    }
     tb_set_jmp_target(tb, n, addr);
 
     /* add in TB jmp list */
@@ -958,7 +962,7 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
 #endif
 }
 
-#ifndef CONFIG_USER_ONLY
+#if defined(CONFIG_SUPERCACHE) && !defined(CONFIG_USER_ONLY)
 static uint16_t scopt_rom_halfword(vaddr pc)
 {
     hwaddr offset, length = 2;
@@ -1266,7 +1270,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             } else {
                 cpu->cflags_next_tb = -1;
                 s.cflags = tcg_supercache_normalize_cflags(s.cflags);
-#ifndef CONFIG_USER_ONLY
+#if defined(CONFIG_SUPERCACHE) && !defined(CONFIG_USER_ONLY)
                 if ((s.cflags & CF_COUNT_MASK) && tcg_supercache_enabled() && tcg_supercache_sealed_icount() &&
                     (s.cflags & ~(CF_COUNT_MASK | CF_CLUSTER_MASK)) == CF_USE_ICOUNT) {
                     /* A one-shot deadline can use a shorter immutable TB.
@@ -1293,7 +1297,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 #endif
             }
 
-#ifndef CONFIG_USER_ONLY
+#if defined(CONFIG_SUPERCACHE) && !defined(CONFIG_USER_ONLY)
             if (unlikely(tcg_sc_prepare_requested)) {
                 scopt_sealed_pretranslate(cpu, &s);
             }
@@ -1306,6 +1310,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             tb = tb_lookup(cpu, s);
             if (tb == NULL) {
                 CPUJumpCache *jc;
+                uint32_t h;
 
                 mmap_lock();
                 tb = tb_gen_code(cpu, s);
@@ -1315,8 +1320,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                  * We add the TB in the virtual pc hash table
                  * for the fast lookup
                  */
+                h = tb_jmp_cache_hash_func(s.pc);
                 jc = cpu->tb_jmp_cache;
-                uint32_t h = tb_jmp_cache_hash_func(s.pc);
                 jc->array[h].pc = s.pc;
                 qatomic_set(&jc->array[h].tb, tb);
             }
@@ -1337,18 +1342,16 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
              * chains, so that every TB entry is observed.
              */
             if (last_tb && likely(!scp_active)) {
-                uintptr_t addr = (uintptr_t)tb->tc.ptr;
                 if (unlikely(tcg_supercache_enabled())) {
-                    addr = tcg_supercache_chain_target(last_tb, tb);
-                }
-
-                if (addr) {
-                    bool installed = tb_add_jump(last_tb, tb_exit, tb, addr);
-
-                    if (unlikely(tcg_sc7_stats_active)) {
-                        tcg_supercache_note_chain_result(last_tb, tb,
-                                                         installed);
+                    uintptr_t addr = tcg_supercache_chain_target(last_tb, tb);
+                    if (addr) {
+                        bool installed = tb_add_jump(last_tb, tb_exit, tb, addr);
+                        if (unlikely(tcg_sc7_stats_active)) {
+                            tcg_supercache_note_chain_result(last_tb, tb, installed);
+                        }
                     }
+                } else {
+                    tb_add_jump(last_tb, tb_exit, tb, 0);
                 }
             }
             if (unlikely(scp_active)) {

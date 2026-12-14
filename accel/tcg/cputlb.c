@@ -126,7 +126,7 @@ static inline uint64_t tlb_addr_write(const CPUTLBEntry *entry)
     return tlb_read_idx(entry, MMU_DATA_STORE);
 }
 
-#if defined(__x86_64__) && defined(__linux__)
+#if defined(CONFIG_SUPERCACHE) && defined(__x86_64__) && defined(__linux__)
 /*
  * Offline scopt producer ABI, exported by the ARM system build. A plain
  * read tag describes the entire guest page with one addend. Slow/subpage

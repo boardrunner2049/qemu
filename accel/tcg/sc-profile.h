@@ -46,7 +46,7 @@ enum {
     SCP_EDGE_F_LONGJMP = 1 << 2,
 };
 
-#ifdef CONFIG_USER_ONLY
+#if defined(CONFIG_USER_ONLY) || !defined(CONFIG_SUPERCACHE)
 
 #define scp_active false
 static inline void scp_dispatch(CPUState *cpu, TranslationBlock *tb,

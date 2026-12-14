@@ -625,6 +625,7 @@ void plugin_gen_tb_end(CPUState *cpu, size_t num_insns)
     tcg_ctx->plugin_insn = NULL;
 }
 
+#ifdef CONFIG_SUPERCACHE
 static int64_t supercache_decode_sleb128(const uint8_t **pp)
 {
     const uint8_t *p = *pp;
@@ -753,3 +754,4 @@ unsigned qemu_plugin_supercache_rehydrate(CPUState *cpu, TranslationBlock *tb,
     tcg_ctx->plugin_insn = NULL;
     return callbacks;
 }
+#endif

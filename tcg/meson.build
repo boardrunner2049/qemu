@@ -28,5 +28,7 @@ if host_os == 'linux'
 endif
 
 user_ss.add_all(tcg_ss)
-system_ss.add(files('supercache.c', 'sc-capture.c'))
+if get_option('supercache')
+  system_ss.add(files('supercache.c', 'sc-capture.c'))
+endif
 system_ss.add_all(tcg_ss)

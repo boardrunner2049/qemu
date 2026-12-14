@@ -3733,7 +3733,7 @@ void qemu_init(int argc, char **argv)
     qemu_process_help_options();
     qemu_maybe_daemonize(pid_file);
 
-#ifdef CONFIG_LINUX
+#if defined(CONFIG_SUPERCACHE) && defined(CONFIG_LINUX)
     if (!QTAILQ_EMPTY(&plugin_list) &&
         g_strcmp0(getenv("QEMU_SC_STABLE_PLUGIN_LAYOUT"), "1") == 0) {
         /*
@@ -3793,10 +3793,12 @@ void qemu_init(int argc, char **argv)
      * Note: uses machine properties such as kernel-irqchip, must run
      * after qemu_apply_machine_options.
      */
+#ifdef CONFIG_SUPERCACHE
     if (icount_opts && (getenv("QEMU_SCOPT_SEALED_RANGES") ||
                         g_strcmp0(getenv("QEMU_SC_SEALED"), "icount") == 0)) {
         qemu_plugin_preload_list(&plugin_list, &error_fatal);
     }
+#endif
     configure_accelerators(argv[0]);
     phase_advance(PHASE_ACCEL_CREATED);
 

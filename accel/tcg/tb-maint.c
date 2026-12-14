@@ -859,6 +859,7 @@ void tb_reset_jump(TranslationBlock *tb, int n)
     tb_set_jmp_target(tb, n, addr);
 }
 
+#ifdef CONFIG_SUPERCACHE
 /*
  * Unlink the outgoing jump @n of @tb (supercache v6, Q8): remove it from
  * the destination's incoming list, point it back at its reset path, and
@@ -875,6 +876,7 @@ void tb_unlink_jump(TranslationBlock *tb, int n)
     tb_reset_jump(tb, n);
     qatomic_set(&tb->jmp_dest[n], (uintptr_t)NULL);
 }
+#endif
 
 /* remove any jumps to the TB */
 static void tb_jmp_cache_inval_tb(TranslationBlock *tb);
@@ -896,6 +898,7 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
     qemu_spin_unlock(&dest->jmp_lock);
 }
 
+#ifdef CONFIG_SUPERCACHE
 /* Private SuperCache TBs live in the host-PC tree and jump lists, but not in
  * the QHT or guest-page TB lists.  Retire those bindings without taking the
  * ordinary qht_remove() early return in do_tb_phys_invalidate().  The caller
@@ -920,6 +923,7 @@ void tb_supercache_protect_code(tb_page_addr_t addr)
     page_find_alloc(addr >> TARGET_PAGE_BITS, true);
     tlb_protect_code(addr & TARGET_PAGE_MASK);
 }
+#endif
 
 static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
 {
@@ -1054,11 +1058,13 @@ TranslationBlock *tb_link_page(TranslationBlock *tb)
     return tb;
 }
 
+#ifdef CONFIG_SUPERCACHE
 TranslationBlock *tb_supercache_link(TranslationBlock *tb)
 {
     tb_lock_pages(tb);
     return tb_link_page(tb);
 }
+#endif
 
 #ifdef CONFIG_USER_ONLY
 /*
