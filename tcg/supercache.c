@@ -1033,12 +1033,12 @@ static struct {
      */
     bool *region_poll_entry_ok;
     TranslationBlock **private_tbs;
+    uint32_t *host_member_index; /* member IDs sorted by tc_offset */
     uint32_t *source_index;
     uint32_t *source_region;
     GHashTable *trusted_tbs;
     bool experiment_source_index;
     bool experiment_linear_source_scan;
-    bool experiment_linear_host_recovery;
     bool experiment_trusted_set;
     bool experiment_no_tree;
     bool experiment_incoming_chain;
@@ -1174,6 +1174,14 @@ static int sc7_cmp_span(const void *ap, const void *bp)
 
     return a->start < b->start ? -1 : a->start > b->start ? 1 :
            a->end < b->end ? -1 : a->end > b->end;
+}
+
+static int sc7_cmp_member_code(const void *a, const void *b)
+{
+    uint64_t x = sc7.members[*(const uint32_t *)a].tc_offset;
+    uint64_t y = sc7.members[*(const uint32_t *)b].tc_offset;
+
+    return (x > y) - (x < y);
 }
 
 static bool sc7_range(uint64_t start, uint64_t size, uint64_t limit,
@@ -1555,11 +1563,19 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
     if (trusted) {
         sc7.trusted_tbs = g_hash_table_new(g_direct_hash, g_direct_equal);
     }
-    /* Widen the bounds at setup for the same-file linear-scan control. */
-    sc7.private_code_start = sc7.experiment_linear_host_recovery ?
-                             0 : private_code_start;
-    sc7.private_code_end = sc7.experiment_linear_host_recovery ?
-                           UINT64_MAX : private_code_end;
+    /*
+     * Region directory order can differ from code placement. Index the
+     * validated, disjoint ranges once; descriptor invalidation does not
+     * move member code.
+     */
+    sc7.host_member_index = g_new(uint32_t, MAX(h.n_members, 1u));
+    for (uint32_t i = 0; i < h.n_members; i++) {
+        sc7.host_member_index[i] = i;
+    }
+    qsort(sc7.host_member_index, h.n_members, sizeof(*sc7.host_member_index),
+          sc7_cmp_member_code);
+    sc7.private_code_start = private_code_start;
+    sc7.private_code_end = private_code_end;
     sc7.header = h;
     if (trusted && supercache.sealed_icount) {
         error_report("sealed icount requires regions with complete TB entry prefixes");
@@ -1926,7 +1942,7 @@ static void sc7_write_stats(void)
                            sc7.composed ? "true" : "false");
     g_string_append_printf(j,
         "  \"experiment\": {\"source_index\": %s, "
-        "\"linear_source_scan\": %s, \"linear_host_recovery\": %s, "
+        "\"linear_source_scan\": %s, "
         "\"trusted_set\": %s, "
         "\"no_tree\": %s, \"incoming_chain\": %s, "
         "\"disable_chaining\": %s, \"no_regions\": %s, "
@@ -1934,7 +1950,6 @@ static void sc7_write_stats(void)
         "\"no_trusted_to_trusted_chain\": %s, \"no_sealed_sc6\": %s},\n",
         sc7.experiment_source_index ? "true" : "false",
         sc7.experiment_linear_source_scan ? "true" : "false",
-        sc7.experiment_linear_host_recovery ? "true" : "false",
         sc7.experiment_trusted_set ? "true" : "false",
         sc7.experiment_no_tree ? "true" : "false",
         sc7.experiment_incoming_chain ? "true" : "false",
@@ -2048,8 +2063,6 @@ static void sc7_configure_from_env(void)
                 sc7.experiment_incoming_chain = true;
             } else if (!strcmp(*token, "disable-chaining")) {
                 sc7.experiment_disable_chaining = true;
-            } else if (!strcmp(*token, "linear-host-recovery")) {
-                sc7.experiment_linear_host_recovery = true;
             } else if (!strcmp(*token, "no-regions")) {
                 sc7.experiment_no_regions = true;
             } else if (!strcmp(*token, "no-trusted-exit-chain")) {
@@ -3248,27 +3261,27 @@ static G_NORETURN void sc7_trusted_recovery_fatal(uint32_t region_index,
     _exit(125);
 }
 
-static bool sc7_trusted_region_for_host(uint64_t offset, uint32_t *index)
+static uint32_t sc7_member_for_host(uint64_t offset)
 {
-    /* Public TBs and new translations typically lie outside every member.
-     * Keep the exact body test below for prefixes, gaps and private code. */
+    uint32_t low = 0, high = sc7.header.n_members;
+
     if (offset < sc7.private_code_start || offset >= sc7.private_code_end) {
-        return false;
+        return UINT32_MAX;
     }
-    for (uint32_t ri = 0; ri < sc7.header.n_regions; ri++) {
-        Sc7RegionEntry *r = &sc7.regions[ri];
+    while (low < high) {
+        uint32_t mid = low + (high - low) / 2;
+        uint32_t id = sc7.host_member_index[mid];
+        const Sc7MemberEntry *m = &sc7.members[id];
 
-        for (uint32_t n = 0; n < r->n_members; n++) {
-            Sc7MemberEntry *m = &sc7.members[r->first_member + n];
-
-            if (offset >= m->tc_offset + SC7_TRUSTED_BODY_OFFSET &&
-                offset < m->tc_offset + m->tc_size) {
-                *index = ri;
-                return true;
-            }
+        if (offset < m->tc_offset) {
+            high = mid;
+        } else if (offset >= m->tc_offset + m->tc_size) {
+            low = mid + 1;
+        } else {
+            return id;
         }
     }
-    return false;
+    return UINT32_MAX;
 }
 
 /*
@@ -4439,22 +4452,20 @@ TranslationBlock *tcg_supercache_host_lookup(uintptr_t tc_ptr)
     }
     offset = tc_ptr - (uintptr_t)supercache.buffer;
     if (sc7.loaded) {
-        if (sc7.trusted) {
-            uint32_t region_index;
+        uint32_t id = sc7_member_for_host(offset);
 
-            if (sc7_trusted_region_for_host(offset, &region_index)) {
-                sc7_trusted_recovery_fatal(region_index, offset);
-            }
-            return NULL;
-        }
-        for (uint32_t i = 0; i < sc7.header.n_members; i++) {
-            Sc7MemberEntry *m = &sc7.members[i];
+        if (id != UINT32_MAX) {
+            const Sc7MemberEntry *m = &sc7.members[id];
 
-            if (sc7.member_prepared[i] && offset >= m->tc_offset &&
-                offset < m->tc_offset + m->tc_size) {
-                return sc7_member_tb(i);
+            if (sc7.trusted) {
+                if (offset - m->tc_offset >= SC7_TRUSTED_BODY_OFFSET) {
+                    sc7_trusted_recovery_fatal(m->region_index, offset);
+                }
+            } else if (sc7.member_prepared[id]) {
+                return sc7_member_tb(id);
             }
         }
+        return NULL;
     }
     if (!supercache.flat) {
         return NULL;
