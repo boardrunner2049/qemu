@@ -141,7 +141,6 @@ static struct {
     uint64_t max_end;
     uint64_t loaded_max_end;
     SupercacheHeader loaded_header;
-    bool configured;
     bool initialized;
     bool flat;
     bool sealed;
@@ -150,10 +149,15 @@ static struct {
     bool user_trusted;
     bool immutable_firmware;
     uint64_t record_checksum_checks;
-    bool exact_pc;
 } supercache = {
     .fd = -1,
 };
+
+/* Configured before vCPU creation. */
+bool tcg_sc_configured;
+bool tcg_sc_exact_pc;
+bool tcg_sc_prepare_requested;
+bool tcg_sc_capture_ranges;
 
 static uint64_t hash_bytes(uint64_t hash, const void *data, size_t len)
 {
@@ -360,7 +364,7 @@ static void configure_restore_stats(void);
 /* scc H1 needs to reject supercache-flat; see tcg/sc-capture.c. */
 bool tcg_supercache_flat_requested(void)
 {
-    return supercache.configured && supercache.flat;
+    return tcg_sc_configured && supercache.flat;
 }
 
 void tcg_supercache_configure(const char *path, bool flat, int splitwx,
@@ -370,6 +374,10 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
     const char *user_trusted = getenv("QEMU_SC_TRUSTED");
     const char *immutable = getenv("QEMU_SC_IMMUTABLE_FIRMWARE");
 
+    tcg_sc_capture_ranges = getenv("QEMU_SCOPT_SEALED_RANGES") != NULL;
+    tcg_sc_prepare_requested = tcg_sc_capture_ranges || getenv("QEMU_SCOPT_SEALED_TRACE") ||
+        getenv("QEMU_SCOPT_SEALED_CONTEXT") || getenv("QEMU_SCOPT_SEALED_CONTEXT_PAGES") ||
+        getenv("QEMU_SCOPT_SEALED_THUMB_IT");
     if (!path) {
         if (sealed && !strcmp(sealed, "icount")) {
             error_report("QEMU_SC_SEALED=icount requires a supercache file");
@@ -389,7 +397,7 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
         exit(EXIT_FAILURE);
     }
     supercache.path = g_canonicalize_filename(path, NULL);
-    supercache.configured = true;
+    tcg_sc_configured = true;
     supercache.flat = flat;
     supercache.sealed_icount = sealed && !strcmp(sealed, "icount");
     if (sealed && strcmp(sealed, "1") && !supercache.sealed_icount) {
@@ -411,16 +419,11 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
     }
     supercache.immutable_firmware = immutable != NULL;
     supercache.sealed = sealed != NULL;
-    supercache.exact_pc = supercache.sealed || getenv("QEMU_SCOPT_SEALED_RANGES");
+    tcg_sc_exact_pc = supercache.sealed || tcg_sc_capture_ranges;
     sc6_configure_from_env();
     sc7_configure_from_env();
     scc_configure_from_env();
     scp_configure_from_env();
-}
-
-bool tcg_supercache_enabled(void)
-{
-    return supercache.configured;
 }
 
 bool tcg_supercache_sealed(void)
@@ -431,11 +434,6 @@ bool tcg_supercache_sealed(void)
 bool tcg_supercache_sealed_icount(void)
 {
     return supercache.initialized && supercache.sealed_icount;
-}
-
-uint32_t tcg_supercache_normalize_cflags(uint32_t cflags)
-{
-    return supercache.exact_pc ? cflags & ~CF_PCREL : cflags;
 }
 
 void *tcg_supercache_buffer(void)
@@ -3092,7 +3090,7 @@ int tcg_supercache_alloc_code_buffer(size_t size, void **buffer,
     bool reuse = false;
     off_t code_end = SUPERCACHE_CODE_OFFSET + size;
 
-    if (!supercache.configured) {
+    if (!tcg_sc_configured) {
         return 0;
     }
 
@@ -4882,7 +4880,7 @@ bool tcg_supercache_flat_invalidate(TranslationBlock *tb)
 bool tcg_supercache_get_info(TCGSupercacheInfo *info)
 {
     memset(info, 0, sizeof(*info));
-    if (!supercache.configured) {
+    if (!tcg_sc_configured) {
         return false;
     }
     info->configured = true;

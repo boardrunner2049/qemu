@@ -53,11 +53,6 @@
 #include "tcg/supercache.h"
 #include "system/cpu-timers-internal.h"
 
-int qemu_plugin_fastdyn_const_pc_chain_version(void)
-{
-    return 1;
-}
-
 /* Uninstall and Reset handlers */
 
 void qemu_plugin_uninstall(qemu_plugin_id_t id, qemu_plugin_simple_cb_t cb)
@@ -470,7 +465,7 @@ __attribute__((weak)) void armv7m_load_elf(CPUState *cs, const char *kernel_file
     if (kernel_filename && as) {
         load_elf_ram_sym(kernel_filename, NULL, NULL, NULL,
                          &entry, NULL, NULL,
-                         NULL, ELFDATA2LSB, EM_NONE, 1, 0, as, false, NULL, NULL);
+                         NULL, ELFDATA2LSB, EM_NONE, 1, 0, as, false, NULL);
     }
 }
 

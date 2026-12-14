@@ -64,12 +64,6 @@ void tcg_gen_exit_tb(const TranslationBlock *tb, unsigned idx);
  */
 void tcg_gen_goto_tb(unsigned idx);
 
-/* Late plugin injection has already passed plugin cleanup markers. */
-void tcg_gen_goto_tb_plugin(unsigned idx);
-
-/* Return an unclaimed outgoing slot, or -1 if both are owned. */
-int tcg_get_unused_goto_tb_slot(void);
-
 /**
  * tcg_gen_lookup_and_goto_ptr() - look up the current TB, jump to it if valid
  * @addr: Guest address of the target TB
@@ -82,8 +76,7 @@ int tcg_get_unused_goto_tb_slot(void);
 void tcg_gen_lookup_and_goto_ptr(void);
 
 void tcg_gen_plugin_cb(unsigned from);
-void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo, TCGType value_type,
-                           TCGTemp *value_low, TCGTemp *value_high);
+void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo);
 
 /* 32 bit ops */
 

@@ -44,8 +44,6 @@
 #include "system/tcg.h"
 #ifndef CONFIG_USER_ONLY
 #include "system/address-spaces.h"
-#include "exec/tb-flush.h"
-#include "qemu/units.h"
 #include "system/memory.h"
 #endif
 #include "exec/helper-proto-common.h"
@@ -214,29 +212,18 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
         return NULL;
     }
     /* The sealed index owns ordinary and deadline-limited guest keys. */
-    if (unlikely(tcg_supercache_sealed())) {
+    if (unlikely(tcg_supercache_enabled()) && tcg_supercache_sealed()) {
         return tcg_supercache_lookup(cpu, s, phys_pc);
     }
     desc.page_addr0 = phys_pc;
     h = tb_hash_func(phys_pc, (s.cflags & CF_PCREL ? 0 : s.pc),
                      s.flags, s.cs_base, s.cflags);
     tb = qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
-    if (!tb) {
+    if (!tb && tcg_supercache_enabled()) {
         tb = tcg_supercache_lookup(cpu, s, phys_pc);
     }
     return tb;
 }
-
-#ifndef CONFIG_USER_ONLY
-/* Publish the slot before recording that this leaf needs invalidation. */
-static void tb_fw_store(CPUJumpCache *jc, vaddr pc, TranslationBlock *tb)
-{
-    size_t index = (pc - jc->fw_base) >> 1;
-
-    qatomic_set(&jc->fw_slots[index], tb);
-    qatomic_store_release(&jc->fw_populated[index / TB_FW_PAGE_SLOTS], true);
-}
-#endif
 
 /**
  * tb_lookup:
@@ -252,8 +239,7 @@ static void tb_fw_store(CPUJumpCache *jc, vaddr pc, TranslationBlock *tb)
  *
  * Returns: an existing translation block or NULL.
  */
-static inline QEMU_ALWAYS_INLINE TranslationBlock *
-tb_lookup(CPUState *cpu, TCGTBCPUState s)
+static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
 {
     TranslationBlock *tb;
     CPUJumpCache *jc;
@@ -263,22 +249,6 @@ tb_lookup(CPUState *cpu, TCGTBCPUState s)
     tcg_debug_assert(!(s.cflags & CF_INVALID));
 
     jc = cpu->tb_jmp_cache;
-#ifndef CONFIG_USER_ONLY
-    if (tb_fw_contains(jc, s.pc)) {
-        size_t index = (s.pc - jc->fw_base) >> 1;
-
-        tb = qatomic_read(&jc->fw_slots[index]);
-        if (likely(tb && tb->cs_base == s.cs_base && tb->flags == s.flags &&
-                   tb_cflags(tb) == s.cflags)) {
-            goto hit;
-        }
-        tb = tb_htable_lookup(cpu, s);
-        if (tb && tb_cflags(tb) == s.cflags) {
-            tb_fw_store(jc, s.pc, tb);
-        }
-        return tb;
-    }
-#endif
     hash = tb_jmp_cache_hash_func(s.pc);
     tb = qatomic_read(&jc->array[hash].tb);
     if (likely(tb &&
@@ -1297,7 +1267,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 cpu->cflags_next_tb = -1;
                 s.cflags = tcg_supercache_normalize_cflags(s.cflags);
 #ifndef CONFIG_USER_ONLY
-                if (tcg_supercache_sealed_icount() && (s.cflags & CF_COUNT_MASK) &&
+                if ((s.cflags & CF_COUNT_MASK) && tcg_supercache_enabled() && tcg_supercache_sealed_icount() &&
                     (s.cflags & ~(CF_COUNT_MASK | CF_CLUSTER_MASK)) == CF_USE_ICOUNT) {
                     /* A one-shot deadline can use a shorter immutable TB.
                      * Do not install a link to or from that override. */
@@ -1324,7 +1294,9 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             }
 
 #ifndef CONFIG_USER_ONLY
-            scopt_sealed_pretranslate(cpu, &s);
+            if (unlikely(tcg_sc_prepare_requested)) {
+                scopt_sealed_pretranslate(cpu, &s);
+            }
 #endif
 
             if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
@@ -1344,16 +1316,9 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                  * for the fast lookup
                  */
                 jc = cpu->tb_jmp_cache;
-#ifndef CONFIG_USER_ONLY
-                if (tb_fw_contains(jc, s.pc)) {
-                    tb_fw_store(jc, s.pc, tb);
-                } else
-#endif
-                {
-                    uint32_t h = tb_jmp_cache_hash_func(s.pc);
-                    jc->array[h].pc = s.pc;
-                    qatomic_set(&jc->array[h].tb, tb);
-                }
+                uint32_t h = tb_jmp_cache_hash_func(s.pc);
+                jc->array[h].pc = s.pc;
+                qatomic_set(&jc->array[h].tb, tb);
             }
 
 #ifndef CONFIG_USER_ONLY
@@ -1372,7 +1337,10 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
              * chains, so that every TB entry is observed.
              */
             if (last_tb && likely(!scp_active)) {
-                uintptr_t addr = tcg_supercache_chain_target(last_tb, tb);
+                uintptr_t addr = (uintptr_t)tb->tc.ptr;
+                if (unlikely(tcg_supercache_enabled())) {
+                    addr = tcg_supercache_chain_target(last_tb, tb);
+                }
 
                 if (addr) {
                     bool installed = tb_add_jump(last_tb, tb_exit, tb, addr);
@@ -1404,7 +1372,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
              * tcg_supercache_chain_target refuses the chain.  With
              * QEMU_SC_V7_STATS the hook also counts dispatcher returns
              * and trusted residual exits. */
-            if (last_tb && tcg_supercache_loop_return(last_tb, tb_exit)) {
+            if (last_tb && unlikely(tcg_supercache_enabled()) &&
+                tcg_supercache_loop_return(last_tb, tb_exit)) {
                 last_tb = NULL;
             }
 
@@ -1485,45 +1454,6 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
     return true;
 }
 
-#ifndef CONFIG_USER_ONLY
-void tcg_set_thumb_jmp_range(CPUState *cs, uint64_t first, uint64_t last)
-{
-    CPUJumpCache *jc = cs->tb_jmp_cache;
-    uint64_t base = first & ~UINT64_C(1);
-    size_t span, npages;
-
-    /*
-     * Limit the guest span to 16 MiB (64 MiB of slots on a 64-bit host).
-     * Larger spans use the ordinary cache.
-     */
-    if (!jc || jc->fw_span || last < first || last - base >= 16 * MiB ||
-        g_strcmp0(g_getenv("QEMU_TB_FIRMWARE_INDEX"), "off") == 0) {
-        return;
-    }
-    span = last - base + 1;
-    npages = DIV_ROUND_UP(span, 2 * TB_FW_PAGE_SLOTS);
-    jc->fw_slots = g_try_new0(TranslationBlock *, npages * TB_FW_PAGE_SLOTS);
-    jc->fw_populated = g_try_new0(bool, npages);
-    if (!jc->fw_slots || !jc->fw_populated) {
-        g_clear_pointer(&jc->fw_populated, g_free);
-        g_clear_pointer(&jc->fw_slots, g_free);
-        return;
-    }
-    jc->fw_base = base;
-    jc->fw_npages = npages;
-    jc->fw_span = span;
-}
-#endif
-
-static void tcg_free_jmp_cache(CPUJumpCache *jc)
-{
-#ifndef CONFIG_USER_ONLY
-    g_free(jc->fw_populated);
-    g_free(jc->fw_slots);
-#endif
-    g_free(jc);
-}
-
 /* undo the initializations in reverse order */
 void tcg_exec_unrealizefn(CPUState *cpu)
 {
@@ -1532,5 +1462,5 @@ void tcg_exec_unrealizefn(CPUState *cpu)
 #endif /* !CONFIG_USER_ONLY */
 
     tlb_destroy(cpu);
-    call_rcu(cpu->tb_jmp_cache, tcg_free_jmp_cache, rcu);
+    g_free_rcu(cpu->tb_jmp_cache, rcu);
 }

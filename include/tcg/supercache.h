@@ -11,10 +11,20 @@ typedef struct TCGContext TCGContext;
 #ifdef CONFIG_SOFTMMU
 void tcg_supercache_configure(const char *path, bool flat, int splitwx,
                               unsigned max_threads);
-bool tcg_supercache_enabled(void);
+extern bool tcg_sc_configured;
+extern bool tcg_sc_capture_ranges;
+extern bool tcg_sc_prepare_requested;
+extern bool tcg_sc_exact_pc;
+static inline bool tcg_supercache_enabled(void)
+{
+    return tcg_sc_configured;
+}
 bool tcg_supercache_sealed(void);
 bool tcg_supercache_sealed_icount(void);
-uint32_t tcg_supercache_normalize_cflags(uint32_t cflags);
+static inline uint32_t tcg_supercache_normalize_cflags(uint32_t cflags)
+{
+    return tcg_sc_exact_pc ? cflags & ~CF_PCREL : cflags;
+}
 void *tcg_supercache_buffer(void);
 uint64_t tcg_supercache_loaded_max_end(void);
 int tcg_supercache_alloc_code_buffer(size_t size, void **buffer,

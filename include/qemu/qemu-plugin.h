@@ -15,8 +15,6 @@
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include "qemu/fastdyn-fragments.h"
-#include "qemu/fastdyn-mmio.h"
 
 /*
  * For best performance, build the plugin with -fvisibility=hidden so that
@@ -257,15 +255,6 @@ void qemu_plugin_vmstate(void);
 QEMU_PLUGIN_API
 uint64_t qemu_plugin_wait_for_budget(void);
 
-QEMU_PLUGIN_API
-bool qemu_plugin_register_fastdyn_fragment(
-    uint64_t guest_pc, const uint8_t *code, size_t code_size,
-    const FastDynCodeSpec *spec, uint64_t *out_hook_id);
-
-QEMU_PLUGIN_API
-bool qemu_plugin_register_fastdyn_mmio_replacement(
-    const FastDynMmioReplacement *replacement, uint64_t *out_hook_id);
-
 /**
  * qemu_plugin_set_budget_exact_stop() - halt exactly on the budget deadline
  * @exact: true to stop the guest precisely on its deadline
@@ -492,8 +481,7 @@ enum qemu_plugin_op {
 	QEMU_PLUGIN_INLINE_UPDATE_MEM,
 	QEMU_PLUGIN_INLINE_LOG_REG,
 	QEMU_PLUGIN_INLINE_LOAD_IO,
-	QEMU_PLUGIN_INLINE_STORE_IO,
-	QEMU_PLUGIN_INLINE_CONST_REG
+	QEMU_PLUGIN_INLINE_STORE_IO
 };
 
 /**
@@ -1147,8 +1135,5 @@ void qemu_plugin_u64_set(qemu_plugin_u64 entry, unsigned int vcpu_index,
 QEMU_PLUGIN_API
 uint64_t qemu_plugin_u64_sum(qemu_plugin_u64 entry);
 
-/* FastDyn private extension level required by the constant-PC overlay. */
-QEMU_PLUGIN_API
-int qemu_plugin_fastdyn_const_pc_chain_version(void);
 
 #endif /* QEMU_QEMU_PLUGIN_H */

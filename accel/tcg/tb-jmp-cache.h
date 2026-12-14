@@ -15,8 +15,6 @@
 #define TB_JMP_CACHE_BITS 12
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
 
-#define TB_FW_PAGE_SLOTS 256
-
 /*
  * Invalidated in parallel; all accesses to 'tb' must be atomic.
  * A valid entry is read/written by a single CPU, therefore there is
@@ -31,63 +29,6 @@ typedef struct CPUJumpCache {
         TranslationBlock *tb;
         vaddr pc;
     } array[TB_JMP_CACHE_SIZE];
-#ifndef CONFIG_USER_ONLY
-    vaddr fw_base;
-    size_t fw_span;
-    size_t fw_npages;
-    TranslationBlock **fw_slots;
-    /*
-     * Once set, each marker stays set until teardown. Concurrent invalidators
-     * independently clear all slots in a leaf before returning.
-     */
-    bool *fw_populated;
-#endif
 } CPUJumpCache;
-
-#ifndef CONFIG_USER_ONLY
-static inline bool tb_fw_contains(const CPUJumpCache *jc, vaddr pc)
-{
-    return pc - jc->fw_base < jc->fw_span && !(pc & 1);
-}
-
-/*
- * Full TB flushes quiesce vCPUs and TLB flushes run on the owning vCPU.
- * Physical TB invalidations can race with fills. The ordinary CF_INVALID
- * check also applies to a fill that overlaps such an invalidation.
- */
-static inline void tb_fw_clear_leaf(CPUJumpCache *jc, size_t leaf)
-{
-    if (qatomic_load_acquire(&jc->fw_populated[leaf])) {
-        size_t first = leaf * TB_FW_PAGE_SLOTS;
-
-        for (size_t i = first; i < first + TB_FW_PAGE_SLOTS; i++) {
-            qatomic_set(&jc->fw_slots[i], NULL);
-        }
-    }
-}
-
-static inline void tb_fw_clear_all(CPUJumpCache *jc)
-{
-    for (size_t i = 0; i < jc->fw_npages; i++) {
-        tb_fw_clear_leaf(jc, i);
-    }
-}
-
-/* Retire all leaves touched by the inclusive guest virtual address range. */
-static inline void tb_fw_clear_range(CPUJumpCache *jc, vaddr lo, vaddr hi)
-{
-    if (jc->fw_span && hi >= jc->fw_base) {
-        vaddr first = MAX(lo, jc->fw_base) - jc->fw_base;
-        vaddr last = MIN(hi - jc->fw_base, jc->fw_span - 1);
-
-        if (first <= last) {
-            for (size_t i = first / (2 * TB_FW_PAGE_SLOTS);
-                 i <= last / (2 * TB_FW_PAGE_SLOTS); i++) {
-                tb_fw_clear_leaf(jc, i);
-            }
-        }
-    }
-}
-#endif
 
 #endif /* ACCEL_TCG_TB_JMP_CACHE_H */

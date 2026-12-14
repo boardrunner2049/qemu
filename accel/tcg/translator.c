@@ -8,6 +8,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "tcg/supercache.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
@@ -217,8 +218,11 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
         /* A sealed producer deliberately has no in-QEMU fault/MMIO rewind.
          * Encode that contract in captured hot TBs instead of mutating every
          * executable page when the cache is loaded. */
-        translator_set_can_do_io(!(tb_cflags(tb) & CF_USE_ICOUNT) &&
-                                 getenv("QEMU_SCOPT_SEALED_RANGES") != NULL);
+#ifdef CONFIG_SOFTMMU
+        translator_set_can_do_io(tcg_sc_capture_ranges && !(tb_cflags(tb) & CF_USE_ICOUNT));
+#else
+        translator_set_can_do_io(false);
+#endif
     }
     tcg_ctx->emit_before_op = db->insn_start;
     translator_set_can_do_io(true);
