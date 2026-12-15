@@ -16,7 +16,9 @@ import tempfile
 from types import SimpleNamespace
 
 from scopt.formats.sc_records import read_sc
-from scopt.formats.supercache import directory_size, write_region_cache
+from scopt.formats.supercache import (
+    directory_size, write_public_cache, write_region_cache,
+)
 from scopt.link import FirmwareMemberLink, FirmwareRegionLink
 
 
@@ -188,6 +190,62 @@ def check_contexts(work, command, env, units, base):
         raise AssertionError(result.stdout + result.stderr)
 
 
+def check_flat_host_order(work, command, env):
+    """Check restored and appended TB owners after native code placement."""
+    cache = work / "flat.sc"
+    command = command.copy()
+    command[-1] = ("tcg,thread=single,tb-size=32,one-insn-per-tb=on,"
+                   f"supercache={cache}")
+    run = ["setarch", "x86_64", "-R", *command]
+    subprocess.run(run, cwd=work, env=env, check=True, timeout=30)
+    raw = read_sc(cache, strict=True)
+    units = raw.units()
+    assert len(units) >= 4
+    # File slots preserve guest-key precedence. SCOPT can place their native
+    # bodies independently. Leave the last TB for QEMU to append on replay.
+    parts = [(u.record_bytes, u.body) for u in reversed(units[:-1])]
+    run[-1] += ",supercache-flat=on"
+    write_public_cache(cache, raw.header, parts)
+    subprocess.run(run, cwd=work, env=env, check=True, timeout=30)
+    replay = read_sc(cache, strict=True)
+    assert replay.count == raw.count and replay.records[-1].tb_offset > max(
+        r.tb_offset for r in replay.records[:-1])
+    write_public_cache(cache, raw.header, parts)
+    commands = [
+        "set pagination off", "set confirm off", "break *gdb_exit", "run",
+        "set $lookup=(void*(*)(unsigned long))tcg_supercache_host_lookup",
+        "set $invalidate=(unsigned char(*)(void*))"
+        "tcg_supercache_flat_invalidate",
+    ]
+    base = replay.header.code_address
+    for r in replay.records:
+        desc, start = base + r.tb_offset, base + r.tc_offset
+        end = start + r.tc_size
+        for address in (start, end - 1):
+            commands.append(
+                f'printf "OWNER %d\\n", $lookup({address}) == (void*){desc}')
+        for address in (desc, end):
+            commands.append(f'printf "GAP %d\\n", $lookup({address}) == 0')
+    first = replay.records[0]
+    commands += [
+        f"set $tb=(void*){base + first.tb_offset}",
+        'printf "INVALIDATED %d\\n", $invalidate($tb)',
+        f'printf "RETIRED %d\\n", $lookup({base + first.tc_offset}) == 0',
+        "continue",
+    ]
+    script = work / "flat.gdb"
+    script.write_text("\n".join(commands) + "\n")
+    gdb = ["gdb", "-q", "-nx", "-batch", "-x", script, "--args"]
+    result = subprocess.run(run[:3] + gdb + run[3:], cwd=work, env=env,
+                            check=True, capture_output=True, text=True,
+                            timeout=30)
+    lines = result.stdout.splitlines()
+    if (lines.count("OWNER 1") != 2 * replay.count
+            or lines.count("GAP 1") != 2 * replay.count
+            or "INVALIDATED 1" not in lines or "RETIRED 1" not in lines):
+        raise AssertionError(result.stdout + result.stderr)
+
+
 def test(qemu, work):
     build_fixture(work)
     cache = work / "cache.sc"
@@ -200,6 +258,7 @@ def test(qemu, work):
     # Keep the deadline and hot TBs at RESET in a sparse, >32 MiB ROM span.
     ranges = "8004008-8004018,c004008-c00400c"
     env = {k: v for k, v in os.environ.items() if not k.startswith("QEMU_SC")}
+    check_flat_host_order(work, command, env)
     subprocess.run(["setarch", "x86_64", "-R", *command], cwd=work, timeout=30, check=True,
                    env=env | {"QEMU_SCOPT_SEALED_RANGES": ranges,
                               "QEMU_SCOPT_SEALED_THUMB_IT": "1",
@@ -235,4 +294,5 @@ if __name__ == "__main__":
     parser.add_argument("qemu", type=Path)
     with tempfile.TemporaryDirectory() as tmp:
         test(parser.parse_args().qemu.resolve(strict=True), Path(tmp))
-    print("ordinary TB, sole singleton and safe SC7 region each passed both orders before and after flush")
+    print("Flat host ownership and invalidation passed. "
+          "Sealed deadline and region lookups passed both orders.")

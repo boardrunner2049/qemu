@@ -137,6 +137,8 @@ static struct {
     SupercacheFlatPage *flat_pages;
     uint32_t *flat_slots;
     uint32_t flat_page_count;
+    uint32_t *flat_host_order;
+    uint32_t flat_host_count;
     uint64_t flat_guest_base;
     uint64_t max_end;
     uint64_t loaded_max_end;
@@ -704,11 +706,45 @@ static SealedChoice *sealed_choice(const SupercacheKey *key)
                                  slot - 1) : NULL;
 }
 
+static int flat_host_compare(const void *ap, const void *bp)
+{
+    uint32_t ai = *(const uint32_t *)ap, bi = *(const uint32_t *)bp;
+    uint64_t a = supercache.entries[ai].record.tb_offset;
+    uint64_t b = supercache.entries[bi].record.tb_offset;
+
+    return a == b ? (ai > bi) - (ai < bi) : (a > b) - (a < b);
+}
+
+/* SCOPT may preserve file slots while relocating their native code. */
+static SupercacheEntry *flat_host_floor(uint64_t offset)
+{
+    uint32_t low = 0, high = supercache.entry_count;
+    SupercacheEntry *floor = NULL;
+
+    while (low < high) {
+        uint32_t mid = low + (high - low) / 2;
+        /* New translations always follow the loaded arena in address order. */
+        uint32_t slot = mid < supercache.flat_host_count ?
+                        supercache.flat_host_order[mid] : mid;
+        SupercacheEntry *entry = &supercache.entries[slot];
+
+        if (entry->record.tb_offset <= offset) {
+            floor = entry;
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return floor;
+}
+
 static void flat_index_init(void)
 {
     uint64_t min_pc = UINT64_MAX;
     uint64_t max_pc = 0;
     uint64_t slot_count = 0;
+    uint64_t previous_tb = 0;
+    bool reordered = false;
 
     if ((!supercache.flat && !supercache.sealed) || !supercache.entry_count) {
         return;
@@ -716,6 +752,8 @@ static void flat_index_init(void)
     for (uint32_t i = 0; i < supercache.entry_count; i++) {
         const SupercacheRecord *record = &supercache.entries[i].record;
 
+        reordered |= record->tb_offset < previous_tb;
+        previous_tb = record->tb_offset;
         if (record->cflags & CF_PCREL) {
             continue;
         }
@@ -725,6 +763,17 @@ static void flat_index_init(void)
         }
         min_pc = MIN(min_pc, record->pc);
         max_pc = MAX(max_pc, record->pc + MAX(record->guest_size, 1));
+    }
+    if (supercache.flat && reordered) {
+        uint32_t n = supercache.entry_count;
+        uint32_t *order = g_new(uint32_t, n);
+
+        for (uint32_t i = 0; i < n; i++) {
+            order[i] = i;
+        }
+        qsort(order, n, sizeof(*order), flat_host_compare);
+        supercache.flat_host_order = order;
+        supercache.flat_host_count = n;
     }
     if (min_pc == UINT64_MAX) {
         return;
@@ -4522,8 +4571,6 @@ TranslationBlock *tcg_supercache_lookup(CPUState *cpu, TCGTBCPUState state,
 TranslationBlock *tcg_supercache_host_lookup(uintptr_t tc_ptr)
 {
     uint64_t offset;
-    uint32_t low = 0;
-    uint32_t high = supercache.entry_count;
     SupercacheEntry *entry;
     SupercacheRecord *record;
 
@@ -4552,22 +4599,14 @@ TranslationBlock *tcg_supercache_host_lookup(uintptr_t tc_ptr)
     if (!supercache.flat) {
         return NULL;
     }
-    while (low < high) {
-        uint32_t mid = low + (high - low) / 2;
-
-        if (supercache.entries[mid].record.tc_offset <= offset) {
-            low = mid + 1;
-        } else {
-            high = mid;
-        }
-    }
-    if (!low) {
+    entry = flat_host_floor(offset);
+    if (!entry) {
         return NULL;
     }
-    entry = &supercache.entries[low - 1];
     record = &entry->record;
     if (!entry->used || entry->invalid ||
-        offset >= record->tc_offset + record->tc_size) {
+        offset < record->tc_offset ||
+        offset - record->tc_offset >= record->tc_size) {
         return NULL;
     }
     return (TranslationBlock *)((uint8_t *)supercache.buffer +
@@ -4846,8 +4885,7 @@ void tcg_supercache_note_exit_requested(const TranslationBlock *tb)
 bool tcg_supercache_flat_invalidate(TranslationBlock *tb)
 {
     uint64_t offset;
-    uint32_t low = 0;
-    uint32_t high = supercache.entry_count;
+    SupercacheEntry *entry;
 
     /*
      * tb-maint has just set CF_INVALID. Update the exact-key choices even
@@ -4871,23 +4909,12 @@ bool tcg_supercache_flat_invalidate(TranslationBlock *tb)
         return false;
     }
     offset = (uint8_t *)tb - (uint8_t *)supercache.buffer;
-    while (low < high) {
-        uint32_t mid = low + (high - low) / 2;
-        uint64_t candidate = supercache.entries[mid].record.tb_offset;
-
-        if (candidate < offset) {
-            low = mid + 1;
-        } else {
-            high = mid;
-        }
-    }
-    if (low == supercache.entry_count ||
-        supercache.entries[low].record.tb_offset != offset ||
-        !supercache.entries[low].used) {
+    entry = flat_host_floor(offset);
+    if (!entry || entry->record.tb_offset != offset || !entry->used) {
         return false;
     }
-    supercache.entries[low].used = false;
-    supercache.entries[low].invalid = true;
+    entry->used = false;
+    entry->invalid = true;
     return true;
 }
 
