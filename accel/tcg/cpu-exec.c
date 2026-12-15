@@ -261,7 +261,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
     }
 
     tb = tb_htable_lookup(cpu, s);
-    if (!tb || (tcg_supercache_enabled() && tb_cflags(tb) != s.cflags)) {
+    if (!tb) {
         return tb;
     }
 
@@ -1284,12 +1284,12 @@ cpu_exec_loop_common(CPUState *cpu, SyncClocks *sc, bool cache_hooks)
 #if defined(CONFIG_SUPERCACHE) && !defined(CONFIG_USER_ONLY)
                 if ((s.cflags & CF_COUNT_MASK) && tcg_supercache_enabled() && tcg_supercache_sealed_icount() &&
                     (s.cflags & ~(CF_COUNT_MASK | CF_CLUSTER_MASK)) == CF_USE_ICOUNT) {
-                    /* A one-shot deadline can use a shorter immutable TB.
-                     * Do not install a link to or from that override. */
+                    /* A deadline may use a shorter immutable TB with a different
+                     * key. Bypass the jump cache and links for this execution. */
                     if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
                         break;
                     }
-                    tb = tb_lookup(cpu, s);
+                    tb = tb_htable_lookup(cpu, s);
                     if (!tb || !tb->icount || tb->icount > (s.cflags & CF_COUNT_MASK)) {
                         error_report("sealed icount deadline has no translation within its budget");
                         exit(EXIT_FAILURE);
