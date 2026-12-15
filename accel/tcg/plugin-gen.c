@@ -407,6 +407,26 @@ static void inject_mem_cb(struct qemu_plugin_dyn_cb *cb,
     }
 }
 
+static void gen_mem_value(const TCGOp *op)
+{
+    TCGTemp *low = arg_temp(op->args[1]);
+    ptrdiff_t low_offset = offsetof(CPUState, neg.plugin_mem_value_low) -
+                           sizeof(CPUState);
+
+    if (TCGOP_TYPE(op) == TCG_TYPE_I32) {
+        tcg_gen_st_i32(temp_tcgv_i32(low), tcg_env,
+                       low_offset + HOST_BIG_ENDIAN * 4);
+    } else {
+        tcg_gen_st_i64(temp_tcgv_i64(low), tcg_env, low_offset);
+        if (TCGOP_TYPE(op) == TCG_TYPE_I128) {
+            TCGTemp *high = arg_temp(op->args[2]);
+            tcg_gen_st_i64(temp_tcgv_i64(high), tcg_env,
+                           offsetof(CPUState, neg.plugin_mem_value_high) -
+                           sizeof(CPUState));
+        }
+    }
+}
+
 static void plugin_gen_inject(struct qemu_plugin_tb *plugin_tb)
 {
     TCGOp *op, *next;
@@ -496,7 +516,7 @@ static void plugin_gen_inject(struct qemu_plugin_tb *plugin_tb)
         case INDEX_op_plugin_mem_cb:
         {
             TCGv_i64 addr = temp_tcgv_i64(arg_temp(op->args[0]));
-            qemu_plugin_meminfo_t meminfo = op->args[1];
+            qemu_plugin_meminfo_t meminfo = op->args[3];
             enum qemu_plugin_mem_rw rw =
                 (qemu_plugin_mem_is_store(meminfo)
                  ? QEMU_PLUGIN_MEM_W : QEMU_PLUGIN_MEM_R);
@@ -510,9 +530,19 @@ static void plugin_gen_inject(struct qemu_plugin_tb *plugin_tb)
             tcg_ctx->emit_before_op = op;
 
             cbs = insn->mem_cbs;
+            bool have_value = false;
             for (i = 0, n = (cbs ? cbs->len : 0); i < n; i++) {
-                inject_mem_cb(&g_array_index(cbs, struct qemu_plugin_dyn_cb, i),
-                              rw, meminfo, addr);
+                struct qemu_plugin_dyn_cb *cb =
+                    &g_array_index(cbs, struct qemu_plugin_dyn_cb, i);
+
+                /* Inline callbacks use only their scoreboard. A regular
+                 * callback may read the value through the plugin API. */
+                if (!have_value && cb->type == PLUGIN_CB_MEM_REGULAR &&
+                    (rw & cb->regular.rw)) {
+                    gen_mem_value(op);
+                    have_value = true;
+                }
+                inject_mem_cb(cb, rw, meminfo, addr);
             }
 
             tcg_ctx->emit_before_op = NULL;

@@ -318,9 +318,12 @@ void tcg_gen_plugin_cb(unsigned from)
     tcg_gen_op1(INDEX_op_plugin_cb, 0, from);
 }
 
-void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo)
+void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo, TCGType value_type,
+                           TCGTemp *value_low, TCGTemp *value_high)
 {
-    tcg_gen_op2(INDEX_op_plugin_mem_cb, 0, tcgv_i64_arg(addr), meminfo);
+    /* The op has a fixed input count. Narrow accesses use only value_low. */
+    tcg_gen_op4(INDEX_op_plugin_mem_cb, value_type, tcgv_i64_arg(addr),
+                temp_arg(value_low), temp_arg(value_high ?: value_low), meminfo);
 }
 
 /* 32 bit ops */
