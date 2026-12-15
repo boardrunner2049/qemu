@@ -379,16 +379,16 @@ static inline bool check_for_breakpoints(CPUState *cpu, vaddr pc,
 }
 
 static inline QEMU_ALWAYS_INLINE const void *
-lookup_tb_ptr_with_state(CPUState *cpu, TCGTBCPUState s, uintptr_t retaddr)
+lookup_tb_ptr_with_state(CPUState *cpu, TCGTBCPUState *s, uintptr_t retaddr)
 {
     TranslationBlock *tb;
-    s.cflags = curr_cflags(cpu);
+    s->cflags = curr_cflags(cpu);
 
-    if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
+    if (check_for_breakpoints(cpu, s->pc, &s->cflags)) {
         cpu_loop_exit(cpu);
     }
 
-    tb = tb_lookup(cpu, s);
+    tb = tb_lookup(cpu, *s);
     if (tb == NULL) {
         if (unlikely(scp_active)) {
             scp_lookup_miss();          /* P3 miss */
@@ -397,11 +397,11 @@ lookup_tb_ptr_with_state(CPUState *cpu, TCGTBCPUState s, uintptr_t retaddr)
     }
 
     if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
-        log_cpu_exec(s.pc, cpu, tb);
+        log_cpu_exec(s->pc, cpu, tb);
     }
 
     if (unlikely(scp_active)) {
-        scp_lookup_hit(cpu, tb, s.pc, retaddr);
+        scp_lookup_hit(cpu, tb, s->pc, retaddr);
     }
     return tb->tc.ptr;
 }
@@ -409,9 +409,12 @@ lookup_tb_ptr_with_state(CPUState *cpu, TCGTBCPUState s, uintptr_t retaddr)
 const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 {
     CPUState *cpu = env_cpu(env);
+    TCGTBCPUState s;
+
     /* The lookup may walk a page table in MMIO between TBs. */
     cpu->neg.can_do_io = true;
-    return lookup_tb_ptr_with_state(cpu, cpu->cc->tcg_ops->get_tb_cpu_state(cpu), GETPC());
+    s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+    return lookup_tb_ptr_with_state(cpu, &s, GETPC());
 }
 
 #if defined(CONFIG_SUPERCACHE) && !defined(CONFIG_USER_ONLY)
@@ -421,7 +424,7 @@ const void *tcg_lookup_tb_ptr_proven_state(CPUState *cpu, vaddr pc,
 {
     TCGTBCPUState s = { .pc = pc, .flags = flags, .cs_base = cs_base };
     cpu->neg.can_do_io = true;
-    return lookup_tb_ptr_with_state(cpu, s, retaddr);
+    return lookup_tb_ptr_with_state(cpu, &s, retaddr);
 }
 #endif
 
