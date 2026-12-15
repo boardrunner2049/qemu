@@ -1299,6 +1299,7 @@ static struct {
     uint64_t trusted_poll_entry_exits;
     char *stats_path;
     /* Bounding interval of all validated private member code, including gaps. */
+    uint64_t private_descriptor_start;
     uint64_t private_code_start;
     uint64_t private_code_end;
 } sc7;
@@ -1693,6 +1694,8 @@ static void sc7_load_ext(uint64_t dir_offset, bool composed)
     }
     qsort(sc7.host_member_index, h.n_members, sizeof(*sc7.host_member_index),
           sc7_cmp_member_code);
+    sc7.private_descriptor_start = h.n_members
+        ? sc7.members[sc7.host_member_index[0]].tb_offset : UINT64_MAX;
     sc7.private_code_start = private_code_start;
     sc7.private_code_end = private_code_end;
     sc7.header = h;
@@ -3387,21 +3390,27 @@ static G_NORETURN void sc7_trusted_recovery_fatal(uint32_t region_index,
     _exit(125);
 }
 
-static uint32_t sc7_member_for_host(uint64_t offset)
+static inline QEMU_ALWAYS_INLINE uint32_t
+sc7_member_for_offset(uint64_t offset, bool descriptor)
 {
     uint32_t low = 0, high = sc7.header.n_members;
 
-    if (offset < sc7.private_code_start || offset >= sc7.private_code_end) {
+    /* The validated regions are disjoint. Inside each, descriptors and code
+     * both follow member order, including shared trusted descriptors. */
+    uint64_t first = descriptor ? sc7.private_descriptor_start : sc7.private_code_start;
+
+    if (offset < first || offset >= sc7.private_code_end) {
         return UINT32_MAX;
     }
     while (low < high) {
         uint32_t mid = low + (high - low) / 2;
         uint32_t id = sc7.host_member_index[mid];
         const Sc7MemberEntry *m = &sc7.members[id];
+        uint64_t start = descriptor ? m->tb_offset : m->tc_offset;
 
-        if (offset < m->tc_offset) {
+        if (offset < start) {
             high = mid;
-        } else if (offset >= m->tc_offset + m->tc_size) {
+        } else if (offset - start >= (descriptor ? 1 : m->tc_size)) {
             low = mid + 1;
         } else {
             return id;
@@ -3821,43 +3830,30 @@ static void sc7_runtime_reset(void)
 
 const uint8_t *tcg_supercache_search_data(const TranslationBlock *tb)
 {
+    uint32_t id;
+    uint64_t offset;
+
     if (!sc7.loaded) {
         return NULL;
     }
+    offset = (uintptr_t)tb - (uintptr_t)supercache.buffer;
+    id = sc7_member_for_offset(offset, true);
+    if (id == UINT32_MAX) {
+        return NULL;
+    }
     if (sc7.trusted) {
-        if (sc7.trusted_tbs && g_hash_table_contains(sc7.trusted_tbs, tb)) {
-            /* Any descriptor of a region, member shadows included. */
-            uint32_t ri = GPOINTER_TO_UINT(
-                g_hash_table_lookup(sc7.trusted_tbs, tb)) - 1;
+        uint32_t ri = sc7.members[id].region_index;
 
+        if (sc7_member_tb(sc7.regions[ri].first_member) == tb ||
+            g_hash_table_contains(sc7.trusted_tbs, tb)) {
             sc7_trusted_recovery_fatal(ri, (uintptr_t)tb->tc.ptr -
                                            (uintptr_t)supercache.buffer);
         }
-        for (uint32_t ri = 0; ri < sc7.header.n_regions; ri++) {
-            Sc7RegionEntry *r = &sc7.regions[ri];
-
-            if (sc7_member_tb(r->first_member) == tb) {
-                uint64_t offset = (uintptr_t)tb->tc.ptr -
-                                  (uintptr_t)supercache.buffer;
-
-                sc7_trusted_recovery_fatal(ri, offset);
-            }
-        }
         return NULL;
     }
-    for (uint32_t i = 0; i < sc7.header.n_members; i++) {
-        /*
-         * Precise SMC recovery retires a region before unwinding the store
-         * that invalidated it.  Descriptor identity and immutable search
-         * bytes remain valid after member_prepared is cleared.
-         */
-        if (sc7_member_tb(i) == tb) {
-            sc7.search_hits++;
-            return (const uint8_t *)supercache.buffer +
-                   sc7.members[i].search_offset;
-        }
-    }
-    return NULL;
+    /* The descriptor address and search bytes survive precise SMC retirement. */
+    sc7.search_hits++;
+    return (const uint8_t *)supercache.buffer + sc7.members[id].search_offset;
 }
 
 static bool sc7_record_overlaps(const SupercacheRecord *r,
@@ -4538,7 +4534,7 @@ TranslationBlock *tcg_supercache_host_lookup(uintptr_t tc_ptr)
     }
     offset = tc_ptr - (uintptr_t)supercache.buffer;
     if (sc7.loaded) {
-        uint32_t id = sc7_member_for_host(offset);
+        uint32_t id = sc7_member_for_offset(offset, false);
 
         if (id != UINT32_MAX) {
             const Sc7MemberEntry *m = &sc7.members[id];
@@ -4586,20 +4582,7 @@ static bool sc7_trusted_tb_lookup(const TranslationBlock *tb, bool count)
     if (count && sc7.stats_path) {
         sc7.trusted_tb_calls++;
     }
-    if (sc7.trusted_tbs) {
-        return g_hash_table_contains(sc7.trusted_tbs, tb);
-    }
-    for (uint32_t ri = 0; ri < sc7.header.n_regions; ri++) {
-        uint32_t entry = sc7.regions[ri].first_member;
-
-        if (count && sc7.stats_path) {
-            sc7.trusted_tb_comparisons++;
-        }
-        if (sc7.private_tbs[entry] == tb) {
-            return true;
-        }
-    }
-    return false;
+    return g_hash_table_contains(sc7.trusted_tbs, tb);
 }
 
 bool tcg_supercache_trusted_tb(const TranslationBlock *tb)
@@ -4614,15 +4597,7 @@ bool tcg_supercache_trusted_tb(const TranslationBlock *tb)
  */
 static uint32_t sc7_trusted_region_index(const TranslationBlock *tb)
 {
-    if (sc7.trusted_tbs) {
-        return GPOINTER_TO_UINT(g_hash_table_lookup(sc7.trusted_tbs, tb)) - 1;
-    }
-    for (uint32_t ri = 0; ri < sc7.header.n_regions; ri++) {
-        if (sc7.private_tbs[sc7.regions[ri].first_member] == tb) {
-            return ri;
-        }
-    }
-    return UINT32_MAX;
+    return GPOINTER_TO_UINT(g_hash_table_lookup(sc7.trusted_tbs, tb)) - 1;
 }
 
 /*

@@ -65,24 +65,29 @@ def build_fixture(work):
         subprocess.run(command, cwd=work, check=True)
 
 
-def add_singleton_region(public, source, output):
-    """Add a safe private region whose public input also serves a deadline."""
+def add_singleton_regions(public, sources, output):
+    """Put two safe regions in directory order opposite to their native addresses."""
     align = lambda value, boundary: (value + boundary - 1) & -boundary
-    start = align(max(r.end_offset for r in public.records), 64)
-    code = align(start + public.header.tb_size, 16)
-    end = code + len(source.body)
-    uid = str(source.slot)
-    member = FirmwareMemberLink(source_uid=uid, inline_context=(), tb_offset=start, tc_offset=code,
-                                tc_size=len(source.code), search_offset=code + len(source.code),
-                                search_size=len(source.search), descriptor=bytes(public.header.tb_size),
-                                code=source.code, search=source.search, guest_vaddr=source.record.pc,
-                                source_hash=hashlib.sha256(source.body).hexdigest())
-    region = FirmwareRegionLink("sha256:" + "2" * 64, "sha256:" + "3" * 64, 0, (member,), (uid,), start, end)
-    link = SimpleNamespace(units=[SimpleNamespace(uid=uid, new_tb_offset=source.record.tb_offset)],
-                           firmware_regions=(region,), firmware_table_offset=align(end, 8),
-                           firmware_table_size=directory_size((region,)))
+    end = max(r.end_offset for r in public.records)
+    regions, units, addresses = [], [], []
+    for source in sources:
+        start = align(end, 64)
+        code = align(start + public.header.tb_size, 16)
+        end = code + len(source.body)
+        uid = str(source.slot)
+        member = FirmwareMemberLink(source_uid=uid, inline_context=(), tb_offset=start, tc_offset=code,
+                                    tc_size=len(source.code), search_offset=code + len(source.code),
+                                    search_size=len(source.search), descriptor=bytes(public.header.tb_size),
+                                    code=source.code, search=source.search, guest_vaddr=source.record.pc,
+                                    source_hash=hashlib.sha256(source.body).hexdigest())
+        region_id = "sha256:" + hashlib.sha256(uid.encode()).hexdigest()
+        regions.append(FirmwareRegionLink(region_id, "sha256:" + "3" * 64, 0, (member,), (uid,), start, end))
+        units.append(SimpleNamespace(uid=uid, new_tb_offset=source.record.tb_offset))
+        addresses.append((start, code + len(source.code) // 2))
+    link = SimpleNamespace(units=units, firmware_regions=tuple(reversed(regions)),
+                           firmware_table_offset=align(end, 8), firmware_table_size=directory_size(regions))
     write_region_cache(output, public.header, [(u.record_bytes, u.body) for u in public.units()], link)
-    return start, code + len(source.code) // 2
+    return addresses
 
 
 def lookup_commands(descriptor, host, limit):
@@ -217,9 +222,12 @@ def test(qemu, work):
     check(RESET, native(limits[7]), native(limits[1]))
     check(RESET + 2, native(solo), native(solo))
     private = work / "region.sc"
-    descriptor, host = add_singleton_region(public, solo, private)
+    other, = [u for u in units if u.record.pc == RESET + 4]
+    sources = (solo, other)
+    addresses = add_singleton_regions(public, sources, private)
     command[-1] = accel + str(private)
-    check(RESET + 2, (base + descriptor, base + host), native(solo))
+    for source, (descriptor, host) in zip(sources, addresses):
+        check(source.record.pc, (base + descriptor, base + host), native(source))
 
 
 if __name__ == "__main__":
