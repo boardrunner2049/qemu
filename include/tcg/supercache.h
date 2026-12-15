@@ -19,6 +19,7 @@ static inline bool tcg_supercache_enabled(void)
 {
     return tcg_sc_configured;
 }
+bool tcg_supercache_needs_exec_hooks(void);
 bool tcg_supercache_sealed(void);
 bool tcg_supercache_sealed_icount(void);
 static inline uint32_t tcg_supercache_normalize_cflags(uint32_t cflags)
@@ -204,6 +205,7 @@ tcg_supercache_code_invalidated(tb_page_addr_t start,
     return false;
 }
 
+#define tcg_sc_exact_pc false
 #define tcg_sc_capture_ranges false
 #define tcg_sc_prepare_requested false
 #define tcg_sc6_stats_active false

@@ -212,7 +212,7 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
         return NULL;
     }
     /* The sealed index owns ordinary and deadline-limited guest keys. */
-    if (unlikely(tcg_supercache_enabled()) && tcg_supercache_sealed()) {
+    if (unlikely(tcg_sc_exact_pc) && tcg_supercache_sealed()) {
         return tcg_supercache_lookup(cpu, s, phys_pc);
     }
     desc.page_addr0 = phys_pc;
@@ -470,6 +470,7 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
      */
     last_tb = tcg_splitwx_to_rw((void *)(ret & ~TB_EXIT_MASK));
     *tb_exit = ret & TB_EXIT_MASK;
+#ifdef CONFIG_TCG_INTERPRETER
     if (unlikely(scp_active)) {
         scp_return(last_tb, *tb_exit, ret);         /* P2 */
     }
@@ -479,6 +480,7 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
     if (unlikely(tcg_sc7_stats_active) && *tb_exit == TB_EXIT_REQUESTED) {
         tcg_supercache_note_exit_requested(last_tb);
     }
+#endif
 
     trace_exec_tb_exit(last_tb, *tb_exit);
 
@@ -808,8 +810,14 @@ static inline bool icount_exit_request(CPUState *cpu)
     return cpu->neg.icount_decr.u16.low + cpu->icount_extra == 0;
 }
 
-static inline bool cpu_handle_interrupt(CPUState *cpu,
-                                        TranslationBlock **last_tb)
+/* Keep these handlers inline when both dispatch loops are compiled. */
+#if defined(CONFIG_SUPERCACHE) && !defined(CONFIG_USER_ONLY)
+#define TCG_DISPATCH_INLINE QEMU_ALWAYS_INLINE
+#else
+#define TCG_DISPATCH_INLINE
+#endif
+static inline TCG_DISPATCH_INLINE bool
+cpu_handle_interrupt(CPUState *cpu, TranslationBlock **last_tb)
 {
     /*
      * If we have requested custom cflags with CF_NOIRQ we should
@@ -916,9 +924,9 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
     return false;
 }
 
-static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
-                                    vaddr pc, TranslationBlock **last_tb,
-                                    int *tb_exit)
+static inline TCG_DISPATCH_INLINE void
+cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb, vaddr pc,
+                 TranslationBlock **last_tb, int *tb_exit)
 {
     trace_exec_tb(tb, pc);
     tb = cpu_tb_exec(cpu, tb, tb_exit);
@@ -1243,8 +1251,8 @@ static void scopt_sealed_pretranslate(CPUState *cpu, TCGTBCPUState *context)
 
 /* main execution loop */
 
-static int __attribute__((noinline))
-cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+static inline QEMU_ALWAYS_INLINE int
+cpu_exec_loop_common(CPUState *cpu, SyncClocks *sc, bool cache_hooks)
 {
     int ret;
 
@@ -1298,7 +1306,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             }
 
 #if defined(CONFIG_SUPERCACHE) && !defined(CONFIG_USER_ONLY)
-            if (unlikely(tcg_sc_prepare_requested)) {
+            if (cache_hooks && unlikely(tcg_sc_prepare_requested)) {
                 scopt_sealed_pretranslate(cpu, &s);
             }
 #endif
@@ -1341,8 +1349,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
              * See if we can patch the calling TB.  Profile mode (scp) never
              * chains, so that every TB entry is observed.
              */
-            if (last_tb && likely(!scp_active)) {
-                if (unlikely(tcg_supercache_enabled())) {
+            if (last_tb && (!cache_hooks || likely(!scp_active))) {
+                if (cache_hooks && unlikely(tcg_supercache_enabled())) {
                     uintptr_t addr = tcg_supercache_chain_target(last_tb, tb);
                     if (addr) {
                         bool installed = tb_add_jump(last_tb, tb_exit, tb, addr);
@@ -1354,7 +1362,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                     tb_add_jump(last_tb, tb_exit, tb, 0);
                 }
             }
-            if (unlikely(scp_active)) {
+            if (cache_hooks && unlikely(scp_active)) {
                 scp_dispatch(cpu, tb, s.pc);                /* P1 */
             }
 
@@ -1375,7 +1383,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
              * tcg_supercache_chain_target refuses the chain.  With
              * QEMU_SC_V7_STATS the hook also counts dispatcher returns
              * and trusted residual exits. */
-            if (last_tb && unlikely(tcg_supercache_enabled()) &&
+            if (cache_hooks && last_tb && unlikely(tcg_supercache_enabled()) &&
                 tcg_supercache_loop_return(last_tb, tb_exit)) {
                 last_tb = NULL;
             }
@@ -1388,6 +1396,18 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
     return ret;
 }
 
+static G_GNUC_NO_INLINE int cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+{
+    return cpu_exec_loop_common(cpu, sc, false);
+}
+
+#if defined(CONFIG_SUPERCACHE) && !defined(CONFIG_USER_ONLY)
+static G_GNUC_NO_INLINE int cpu_sc_exec_loop(CPUState *cpu, SyncClocks *sc)
+{
+    return cpu_exec_loop_common(cpu, sc, true);
+}
+#endif
+
 static int cpu_exec_setjmp(CPUState *cpu, SyncClocks *sc)
 {
     /* Prepare setjmp context for exception handling. */
@@ -1395,6 +1415,11 @@ static int cpu_exec_setjmp(CPUState *cpu, SyncClocks *sc)
         cpu_exec_longjmp_cleanup(cpu);
     }
 
+#if defined(CONFIG_SUPERCACHE) && !defined(CONFIG_USER_ONLY)
+    if (tcg_supercache_needs_exec_hooks()) {
+        return cpu_sc_exec_loop(cpu, sc);
+    }
+#endif
     return cpu_exec_loop(cpu, sc);
 }
 

@@ -142,6 +142,7 @@ static struct {
     uint64_t loaded_max_end;
     SupercacheHeader loaded_header;
     bool initialized;
+    bool dirty;
     bool flat;
     bool sealed;
     bool sealed_icount;
@@ -334,6 +335,7 @@ static void write_header(void)
 {
     ssize_t ret;
 
+    supercache.dirty = true;
     supercache.header.checksum = header_checksum(&supercache.header);
     ret = pwrite(supercache.fd, &supercache.header,
                  sizeof(supercache.header), 0);
@@ -352,7 +354,7 @@ static off_t record_offset(uint64_t index)
 
 static void sync_cache(void)
 {
-    if (supercache.initialized) {
+    if (supercache.dirty) {
         fdatasync(supercache.fd);
     }
 }
@@ -1300,6 +1302,13 @@ static struct {
     uint64_t private_code_start;
     uint64_t private_code_end;
 } sc7;
+
+bool tcg_supercache_needs_exec_hooks(void)
+{
+    return tcg_sc_prepare_requested || scp_active || tcg_sc6_stats_active ||
+           tcg_sc7_stats_active || sc6.loaded || sc7.loaded ||
+           sc7.experiment_disable_chaining;
+}
 
 static void sc7_runtime_reset(void);
 static void sc7_mapping_changed(CPUState *cpu);
@@ -3186,6 +3195,30 @@ int tcg_supercache_alloc_code_buffer(size_t size, void **buffer,
     return PROT_NONE;
 }
 
+#ifndef CONFIG_TCG_INTERPRETER
+static tcg_prologue_fn *sc_host_prologue;
+
+/* Only profiling and exit statistics observe returns from generated code. */
+static uintptr_t QEMU_DISABLE_CFI
+sc_observed_exec(CPUArchState *env, const void *code)
+{
+    uintptr_t ret = sc_host_prologue(env, code);
+    TranslationBlock *tb = tcg_splitwx_to_rw((void *)(ret & ~TB_EXIT_MASK));
+    int exit_index = ret & TB_EXIT_MASK;
+
+    if (scp_active) {
+        scp_return(tb, exit_index, ret);
+    }
+    if (tcg_sc6_stats_active) {
+        tcg_supercache_v6_note_exit(tb, exit_index);
+    }
+    if (tcg_sc7_stats_active && exit_index == TB_EXIT_REQUESTED) {
+        tcg_supercache_note_exit_requested(tb);
+    }
+    return ret;
+}
+#endif
+
 void tcg_supercache_after_prologue(TCGContext *s)
 {
     uint64_t prologue_end;
@@ -3194,6 +3227,12 @@ void tcg_supercache_after_prologue(TCGContext *s)
     if (!supercache.initialized) {
         return;
     }
+#ifndef CONFIG_TCG_INTERPRETER
+    if (scp_active || tcg_sc6_stats_active || tcg_sc7_stats_active) {
+        sc_host_prologue = tcg_qemu_tb_exec;
+        tcg_qemu_tb_exec = sc_observed_exec;
+    }
+#endif
     prologue_end = (uint8_t *)s->code_ptr - (uint8_t *)supercache.buffer;
     if (supercache.header.prologue_end &&
         supercache.header.prologue_end != prologue_end) {
@@ -4900,6 +4939,11 @@ bool tcg_supercache_get_info(TCGSupercacheInfo *info)
 }
 
 #else /* CONFIG_LINUX && HOST_X86_64 */
+
+bool tcg_supercache_needs_exec_hooks(void)
+{
+    return false;
+}
 
 void tcg_supercache_restore_window(bool started)
 {
