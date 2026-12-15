@@ -2845,6 +2845,10 @@ void qemu_init(int argc, char **argv)
     MachineClass *machine_class;
     bool userconfig = true;
     FILE *vmstate_dump_file = NULL;
+#if defined(CONFIG_SUPERCACHE) && defined(CONFIG_LINUX)
+    bool stable_sc_layout =
+        g_strcmp0(getenv("QEMU_SC_STABLE_PLUGIN_LAYOUT"), "1") == 0;
+#endif
 
     qemu_add_opts(&qemu_drive_opts);
     qemu_add_drive_opts(&qemu_legacy_drive_opts);
@@ -2890,6 +2894,12 @@ void qemu_init(int argc, char **argv)
     module_allow_arch(target_name());
 #endif
 
+#if defined(CONFIG_SUPERCACHE) && defined(CONFIG_LINUX)
+    /* Monitor coroutine stacks can otherwise occupy the recorded SC arena. */
+    if (stable_sc_layout) {
+        rcu_wait_for_worker_startup();
+    }
+#endif
     qemu_init_subsystems();
 
     /* first pass of option parsing */
@@ -3734,13 +3744,8 @@ void qemu_init(int argc, char **argv)
     qemu_maybe_daemonize(pid_file);
 
 #if defined(CONFIG_SUPERCACHE) && defined(CONFIG_LINUX)
-    if (!QTAILQ_EMPTY(&plugin_list) &&
-        g_strcmp0(getenv("QEMU_SC_STABLE_PLUGIN_LAYOUT"), "1") == 0) {
-        /*
-         * The RCU worker's first allocator arena can race with dlopen() and
-         * displace executable plugin mappings hashed by SuperCache. Wait
-         * after any daemon fork, before loading plugins or creating backends.
-         */
+    /* A daemon child has its own RCU worker and allocator startup. */
+    if (stable_sc_layout && is_daemonized()) {
         rcu_wait_for_worker_startup();
     }
 #endif
