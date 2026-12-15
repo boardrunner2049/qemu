@@ -382,7 +382,7 @@ static inline QEMU_ALWAYS_INLINE const void *
 lookup_tb_ptr_with_state(CPUState *cpu, TCGTBCPUState s, uintptr_t retaddr)
 {
     TranslationBlock *tb;
-    s.cflags = tcg_supercache_normalize_cflags(curr_cflags(cpu));
+    s.cflags = curr_cflags(cpu);
 
     if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
         cpu_loop_exit(cpu);
@@ -592,7 +592,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
         cpu->running = true;
 
         TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
-        s.cflags = tcg_supercache_normalize_cflags(curr_cflags(cpu));
+        s.cflags = curr_cflags(cpu);
 
         /* Execute in a serial context. */
         s.cflags &= ~CF_PARALLEL;
@@ -1266,7 +1266,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
              * does not require tcg headers for cpu_common_reset.
              */
             if (s.cflags == -1) {
-                s.cflags = tcg_supercache_normalize_cflags(curr_cflags(cpu));
+                s.cflags = curr_cflags(cpu);
             } else {
                 cpu->cflags_next_tb = -1;
                 s.cflags = tcg_supercache_normalize_cflags(s.cflags);
