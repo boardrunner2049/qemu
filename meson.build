@@ -4323,7 +4323,7 @@ foreach target : target_dirs
   if target.endswith('-softmmu')
     target_type='system'
     if host_os == 'linux' and target_base_arch == 'arm' and 'CONFIG_TCG' in config_target
-      if host_machine.cpu_family() == 'x86_64'
+      if get_option('supercache') and host_machine.cpu_family() == 'x86_64'
         link_args += ['-Wl,-u,scopt_tlb_read_group_v1']
         link_args += cc.get_supported_link_arguments('-Wl,--export-dynamic-symbol=scopt_tlb_read_group_v1')
       endif
