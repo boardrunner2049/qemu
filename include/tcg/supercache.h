@@ -36,6 +36,11 @@ void tcg_supercache_runtime_reset(void);
 void tcg_supercache_record(TranslationBlock *tb, const void *end);
 TranslationBlock *tcg_supercache_lookup(CPUState *cpu, TCGTBCPUState state,
                                         tb_page_addr_t phys_pc);
+#if defined(CONFIG_LINUX) && defined(HOST_X86_64)
+/* Keep no-file mode selection and its helper out of the cache replay code. */
+#define TCG_SC_NOFILE_TEXT __attribute__((noinline, section(".sc_nofile")))
+TCG_SC_NOFILE_TEXT const void *tcg_lookup_no_file(CPUArchState *env);
+#endif
 const void *tcg_lookup_tb_ptr_proven_state(CPUState *cpu, vaddr pc,
                                            uint32_t flags, uint64_t cs_base,
                                            uintptr_t retaddr);

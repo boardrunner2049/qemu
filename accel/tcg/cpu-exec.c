@@ -379,7 +379,8 @@ static inline bool check_for_breakpoints(CPUState *cpu, vaddr pc,
 }
 
 static inline QEMU_ALWAYS_INLINE const void *
-lookup_tb_ptr_with_state(CPUState *cpu, TCGTBCPUState *s, uintptr_t retaddr)
+lookup_tb_ptr_with_state(CPUState *cpu, TCGTBCPUState *s, uintptr_t retaddr,
+                         bool profile)
 {
     TranslationBlock *tb;
     s->cflags = curr_cflags(cpu);
@@ -390,7 +391,7 @@ lookup_tb_ptr_with_state(CPUState *cpu, TCGTBCPUState *s, uintptr_t retaddr)
 
     tb = tb_lookup(cpu, *s);
     if (tb == NULL) {
-        if (unlikely(scp_active)) {
+        if (profile && unlikely(scp_active)) {
             scp_lookup_miss();          /* P3 miss */
         }
         return tcg_code_gen_epilogue;
@@ -400,13 +401,14 @@ lookup_tb_ptr_with_state(CPUState *cpu, TCGTBCPUState *s, uintptr_t retaddr)
         log_cpu_exec(s->pc, cpu, tb);
     }
 
-    if (unlikely(scp_active)) {
+    if (profile && unlikely(scp_active)) {
         scp_lookup_hit(cpu, tb, s->pc, retaddr);
     }
     return tb->tc.ptr;
 }
 
-const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+static inline QEMU_ALWAYS_INLINE const void *
+lookup_tb_ptr_from_env(CPUArchState *env, bool profile)
 {
     CPUState *cpu = env_cpu(env);
     TCGTBCPUState s;
@@ -414,8 +416,20 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     /* The lookup may walk a page table in MMIO between TBs. */
     cpu->neg.can_do_io = true;
     s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
-    return lookup_tb_ptr_with_state(cpu, &s, GETPC());
+    return lookup_tb_ptr_with_state(cpu, &s, GETPC(), profile);
 }
+
+const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+{
+    return lookup_tb_ptr_from_env(env, true);
+}
+
+#ifdef TCG_SC_NOFILE_TEXT
+const void *tcg_lookup_no_file(CPUArchState *env)
+{
+    return lookup_tb_ptr_from_env(env, false);
+}
+#endif
 
 #if defined(CONFIG_SUPERCACHE) && !defined(CONFIG_USER_ONLY)
 const void *tcg_lookup_tb_ptr_proven_state(CPUState *cpu, vaddr pc,
@@ -424,7 +438,7 @@ const void *tcg_lookup_tb_ptr_proven_state(CPUState *cpu, vaddr pc,
 {
     TCGTBCPUState s = { .pc = pc, .flags = flags, .cs_base = cs_base };
     cpu->neg.can_do_io = true;
-    return lookup_tb_ptr_with_state(cpu, &s, retaddr);
+    return lookup_tb_ptr_with_state(cpu, &s, retaddr, true);
 }
 #endif
 

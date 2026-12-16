@@ -25,7 +25,7 @@
 #include "exec/target_page.h"
 #include "qapi/error.h"
 #include "system/memory.h"
-#include "tcg/tcg.h"
+#include "tcg/tcg-op-common.h"
 #include "accel/tcg/internal-common.h"
 #include "accel/tcg/probe.h"
 #include "qemu/bitops.h"
@@ -371,6 +371,15 @@ bool tcg_supercache_flat_requested(void)
     return tcg_sc_configured && supercache.flat;
 }
 
+static TCG_SC_NOFILE_TEXT void configure_lookup_profile(void)
+{
+    scp_configure_from_env();
+    /* Profiling requires a file. Choose the helper before tcg_init(). */
+    if (!tcg_supercache_enabled()) {
+        helper_info_lookup_tb_ptr.func = tcg_lookup_no_file;
+    }
+}
+
 void tcg_supercache_configure(const char *path, bool flat, int splitwx,
                               unsigned max_threads)
 {
@@ -389,7 +398,7 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
         }
         /* Let capture/profile reject their switch without a supercache. */
         scc_configure_from_env();
-        scp_configure_from_env();
+        configure_lookup_profile();
         return;
     }
     if (splitwx > 0) {
@@ -427,7 +436,7 @@ void tcg_supercache_configure(const char *path, bool flat, int splitwx,
     sc6_configure_from_env();
     sc7_configure_from_env();
     scc_configure_from_env();
-    scp_configure_from_env();
+    configure_lookup_profile();
 }
 
 bool tcg_supercache_sealed(void)
